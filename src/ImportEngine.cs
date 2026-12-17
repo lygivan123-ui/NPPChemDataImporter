@@ -847,14 +847,28 @@ namespace NPPChemDataImporter
             {
                 wb = excel.Workbooks.Open(workPath, 0, false);
 
+                // 若目标文件名包含年份（如 2026年 / 2027年），自动按年份过滤防止跨年混入
+                int? fileYear = ExcelHelper.ExtractYearFromFileName(config.TargetBlowdownPath);
+                var scopedLcq = lcqRecords;
+                if (fileYear.HasValue)
+                {
+                    scopedLcq = lcqRecords.Where(x => x.SampleDate.Year == fileYear.Value).ToList();
+                    int filteredOut = lcqRecords.Count - scopedLcq.Count;
+                    if (filteredOut > 0)
+                    {
+                        _log(string.Format("  [年份过滤] 目标文件为 {0} 年台账：保留 {1} 条，跳过非 {0} 年记录 {2} 条。",
+                            fileYear.Value, scopedLcq.Count, filteredOut));
+                    }
+                }
+
                 // 按 (机组, 月份) 分组处理
-                var monthGroups = lcqRecords.GroupBy(x => new { x.Unit, x.SampleDate.Month })
-                                            .OrderBy(g => g.Key.Unit).ThenBy(g => g.Key.Month);
+                var monthGroups = scopedLcq.GroupBy(x => new { x.Unit, x.SampleDate.Month })
+                                           .OrderBy(g => g.Key.Unit).ThenBy(g => g.Key.Month);
 
                 foreach (var mg in monthGroups)
                 {
                     string expectedSheet = string.Format("{0}#{1}月", mg.Key.Unit, mg.Key.Month);
-                    dynamic ws = ExcelHelper.FindWorksheetByTrimmedName(wb, expectedSheet);
+                    dynamic ws = ExcelHelper.FindUnitMonthWorksheet(wb, mg.Key.Unit, mg.Key.Month);
                     if (ws == null)
                     {
                         _log("  [警告] 未找到工作表: " + expectedSheet);
@@ -1003,14 +1017,37 @@ namespace NPPChemDataImporter
             {
                 wb = excel.Workbooks.Open(workPath, 0, false);
 
-                var normalRecs = jaaRecords.Where(x => !x.IsRetainSample).ToList();
+                var allNormalRecs = jaaRecords.Where(x => !x.IsRetainSample).ToList();
+
+                // 若目标文件名包含年份（如 2026年 / 2027年），自动按年份过滤防止跨年混入
+                int? fileYear = ExcelHelper.ExtractYearFromFileName(config.TargetPrimaryChemPath);
+                var normalRecs = allNormalRecs;
+                if (fileYear.HasValue)
+                {
+                    normalRecs = allNormalRecs.Where(x => x.SampleDate.Year == fileYear.Value).ToList();
+                    int filteredOut = allNormalRecs.Count - normalRecs.Count;
+                    if (filteredOut > 0)
+                    {
+                        _log(string.Format("  [年份过滤] 目标文件为 {0} 年台账：保留 {1} 条，跳过非 {0} 年记录 {2} 条。",
+                            fileYear.Value, normalRecs.Count, filteredOut));
+                    }
+                }
+                if (normalRecs.Count == 0)
+                {
+                    summary.Success = true;
+                    summary.Message = fileYear.HasValue ? string.Format("源文件中无 {0} 年 JAA 数据，已跳过", fileYear.Value) : "源文件中无 JAA 一回路数据，已跳过";
+                    _log("  [提示] " + summary.Message);
+                    return summary;
+                }
+
+                int latestScopedMonth = normalRecs.Max(x => x.SampleDate).Month;
                 var monthGroups = normalRecs.GroupBy(x => new { x.Unit, x.SampleDate.Month })
                                             .OrderBy(g => g.Key.Unit).ThenBy(g => g.Key.Month);
 
                 foreach (var mg in monthGroups)
                 {
                     string expectedSheet = string.Format("{0}#{1}月", mg.Key.Unit, mg.Key.Month);
-                    dynamic ws = ExcelHelper.FindWorksheetByTrimmedName(wb, expectedSheet);
+                    dynamic ws = ExcelHelper.FindUnitMonthWorksheet(wb, mg.Key.Unit, mg.Key.Month);
                     if (ws == null)
                     {
                         _log("  [警告] 未找到工作表: " + expectedSheet);
@@ -1319,7 +1356,7 @@ namespace NPPChemDataImporter
                             ExcelHelper.ColumnIndexToLetter(colRightNh3),
                             rightAdded, rightUpdated));
                     }
-                    else if (rightCandidates.Count > 0 && mg.Key.Month == normalRecs.Max(x => x.SampleDate.Month))
+                    else if (rightCandidates.Count > 0 && mg.Key.Month == latestScopedMonth)
                     {
                         _log(string.Format("  [{0}] 右侧({1}/{2}/{3}) 无新增/更新（源候选 {4} 条：重复跳过 {5}，已有历史日跳过 {6}，最新已有日期 {7}）。",
                             expectedSheet,

@@ -293,15 +293,70 @@ namespace NPPChemDataImporter
         }
 
         /// <summary>
-        /// 解析机组号（兼容 "1", "1#", "1号机", 1.0 等）
+        /// 解析机组号（严格匹配独立 1/2，兼容 "1", "2", 1.0, "1#", "1号机", "1号机组", "U1"，排除 "10"/"12"/"3" 等）
         /// </summary>
         public static int ParseUnit(object raw)
         {
+            if (raw == null) return 0;
+            if (raw is double || raw is float || raw is int || raw is long)
+            {
+                double d = Convert.ToDouble(raw);
+                if (Math.Abs(d - 1.0) < 0.0001) return 1;
+                if (Math.Abs(d - 2.0) < 0.0001) return 2;
+                return 0;
+            }
             string s = SafeTrim(raw);
             if (string.IsNullOrEmpty(s)) return 0;
-            Match m = Regex.Match(s, @"[12]");
-            if (m.Success) return int.Parse(m.Value);
+            double num;
+            if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out num))
+            {
+                if (Math.Abs(num - 1.0) < 0.0001) return 1;
+                if (Math.Abs(num - 2.0) < 0.0001) return 2;
+                return 0;
+            }
+            // 使用负向数字前后瞻，避免将 "10"、"12"、"20" 误判为 1 或 2
+            Match m = Regex.Match(s, @"(?<!\d)([12])(?!\d)");
+            if (m.Success) return int.Parse(m.Groups[1].Value);
             return 0;
+        }
+
+        /// <summary>
+        /// 从目标台账文件名中提取 4 位年份（如 "2026年一期..." -> 2026），未识别则返回 null
+        /// </summary>
+        public static int? ExtractYearFromFileName(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return null;
+            string name = Path.GetFileNameWithoutExtension(filePath) ?? "";
+            Match m = Regex.Match(name, @"(?<!\d)(20\d{2})(?!\d)");
+            if (m.Success)
+            {
+                int y = int.Parse(m.Groups[1].Value);
+                if (y >= 2000 && y <= 2099) return y;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 按机组号与月份查找工作表（兼容 1#1月、1#1月 、1#01月、1# 1月、1号机1月、1号机组01月、U1-1月 等变体）
+        /// </summary>
+        public static dynamic FindUnitMonthWorksheet(dynamic wb, int unit, int month)
+        {
+            string exact = string.Format("{0}#{1}月", unit, month);
+            dynamic ws = FindWorksheetByTrimmedName(wb, exact);
+            if (ws != null) return ws;
+
+            string pattern = string.Format(@"^(?:{0}#|{0}＃|{0}号机组?|U{0})[\-_]*0?{1}月?$", unit, month);
+            int count = (int)wb.Worksheets.Count;
+            for (int i = 1; i <= count; i++)
+            {
+                dynamic cand = wb.Worksheets.Item(i);
+                string compact = Regex.Replace(Convert.ToString(cand.Name) ?? "", @"\s+", "");
+                if (Regex.IsMatch(compact, pattern, RegexOptions.IgnoreCase))
+                {
+                    return cand;
+                }
+            }
+            return null;
         }
 
         /// <summary>

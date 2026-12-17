@@ -45,7 +45,7 @@ namespace NPPChemDataImporter
 
         private void InitializeUI()
         {
-            Text = "核电化学/放化数据自动导入工具 v1.0.1";
+            Text = "核电化学/放化数据自动导入工具 v1.0.2";
             Size = new Size(880, 740);
             MinimumSize = new Size(820, 680);
             StartPosition = FormStartPosition.CenterScreen;
