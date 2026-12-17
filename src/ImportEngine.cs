@@ -146,21 +146,31 @@ namespace NPPChemDataImporter
                 int colTime = FindCol(headers, h => h.Contains("采样完成时间"));
 
                 // 判断文件中包含的系统类型（也支持单文件同时含 JAA 和 LCQ）
-                // JAA 特征列
-                int colJaaNh3 = FindCol(headers, h => h.Contains("阳离子") && h.Contains("NH3"));
-                if (colJaaNh3 < 0) colJaaNh3 = FindCol(headers, h => h.Contains("NH3") && h.Contains("mg/L"));
-                int colJaaAlkali = FindCol(headers, h => h.Contains("阳离子") && h.Contains("总碱金属"));
-                if (colJaaAlkali < 0) colJaaAlkali = FindCol(headers, h => h.Contains("总碱金属") && !h.Contains("区域"));
-                int colJaaH2Manual = FindCol(headers, h => h.Contains("H2") && !h.Contains("在线表") && !h.Contains("H3BO3"));
-                int colJaaH2Online = FindCol(headers, h => h.Contains("H2") && h.Contains("在线表"));
-                int colJaaH3bo3Manual = FindCol(headers, h => h.Contains("H3BO3") && !h.Contains("在线表"));
-                int colJaaH3bo3Online = FindCol(headers, h => h.Contains("H3BO3") && h.Contains("在线表"));
-                int colJaaSo4 = FindCol(headers, h => h.Contains("SO42-") && !h.Contains("阴离子"));
-                if (colJaaSo4 < 0) colJaaSo4 = FindCol(headers, h => h.Contains("SO42-"));
-                int colJaaCl = FindCol(headers, h => h.Contains("Cl-") && !h.Contains("在线表") && !h.Contains("阴离子"));
-                if (colJaaCl < 0) colJaaCl = FindCol(headers, h => h.Contains("Cl-") && !h.Contains("在线表"));
-                int colJaaF = FindCol(headers, h => h.Contains("F-") && !h.Contains("阴离子"));
-                if (colJaaF < 0) colJaaF = FindCol(headers, h => h.Contains("F-"));
+                // JAA 特征列（使用多列匹配，自动兼容新旧重复列、独立 NH3/总碱金属/阴离子列、NH3 下标及全角括号）
+                var colsJaaNh3 = DistinctAppendCols(
+                    FindAllCols(headers, h => h.Contains("阳离子") && ContainsIgnoreCase(h, "NH3")),
+                    FindAllCols(headers, h => ContainsIgnoreCase(h, "NH3") && !h.Contains("加氨"))
+                );
+                var colsJaaAlkali = DistinctAppendCols(
+                    FindAllCols(headers, h => h.Contains("阳离子") && h.Contains("总碱金属")),
+                    FindAllCols(headers, h => h.Contains("总碱金属") && !h.Contains("区域"))
+                );
+                var colsJaaH2Manual = FindAllCols(headers, h => ContainsIgnoreCase(h, "H2") && !h.Contains("在线表") && !ContainsIgnoreCase(h, "H3BO3") && !ContainsIgnoreCase(h, "N2H4") && !ContainsIgnoreCase(h, "H2O"));
+                var colsJaaH2Online = FindAllCols(headers, h => ContainsIgnoreCase(h, "H2") && h.Contains("在线表") && !ContainsIgnoreCase(h, "H3BO3") && !ContainsIgnoreCase(h, "N2H4"));
+                var colsJaaH3bo3Manual = FindAllCols(headers, h => ContainsIgnoreCase(h, "H3BO3") && !h.Contains("在线表"));
+                var colsJaaH3bo3Online = FindAllCols(headers, h => ContainsIgnoreCase(h, "H3BO3") && h.Contains("在线表"));
+                var colsJaaSo4 = DistinctAppendCols(
+                    FindAllCols(headers, h => ContainsIgnoreCase(h, "SO42-") && !h.Contains("阴离子")),
+                    FindAllCols(headers, h => ContainsIgnoreCase(h, "SO42-"))
+                );
+                var colsJaaCl = DistinctAppendCols(
+                    FindAllCols(headers, h => ContainsIgnoreCase(h, "Cl-") && !h.Contains("在线表") && !h.Contains("阴离子")),
+                    FindAllCols(headers, h => ContainsIgnoreCase(h, "Cl-") && !h.Contains("在线表"))
+                );
+                var colsJaaF = DistinctAppendCols(
+                    FindAllCols(headers, h => ContainsIgnoreCase(h, "F-") && !h.Contains("阴离子")),
+                    FindAllCols(headers, h => ContainsIgnoreCase(h, "F-"))
+                );
 
                 // JAA 放化核素列映射（源列 -> 目标放化表列 6..39）
                 var nuclideT0Map = BuildNuclideT0Map(headers);
@@ -214,15 +224,15 @@ namespace NPPChemDataImporter
                             SampleDate = sampleDate,
                             SampleTime = sampleTime,
                             SampleTimeStr = sampleTimeStr,
-                            NH3 = GetCellStr(data, r, colJaaNh3),
-                            TotalAlkali = GetCellStr(data, r, colJaaAlkali),
-                            H2Manual = GetCellStr(data, r, colJaaH2Manual),
-                            H2Online = GetCellStr(data, r, colJaaH2Online),
-                            H3BO3Manual = GetCellStr(data, r, colJaaH3bo3Manual),
-                            H3BO3Online = GetCellStr(data, r, colJaaH3bo3Online),
-                            SO4 = GetCellStr(data, r, colJaaSo4),
-                            Cl = GetCellStr(data, r, colJaaCl),
-                            F = GetCellStr(data, r, colJaaF)
+                            NH3 = GetFirstValidCellStr(data, r, colsJaaNh3),
+                            TotalAlkali = GetFirstValidCellStr(data, r, colsJaaAlkali),
+                            H2Manual = GetFirstValidCellStr(data, r, colsJaaH2Manual),
+                            H2Online = GetFirstValidCellStr(data, r, colsJaaH2Online),
+                            H3BO3Manual = GetFirstValidCellStr(data, r, colsJaaH3bo3Manual),
+                            H3BO3Online = GetFirstValidCellStr(data, r, colsJaaH3bo3Online),
+                            SO4 = GetFirstValidCellStr(data, r, colsJaaSo4),
+                            Cl = GetFirstValidCellStr(data, r, colsJaaCl),
+                            F = GetFirstValidCellStr(data, r, colsJaaF)
                         };
 
                         double pVal;
@@ -292,6 +302,11 @@ namespace NPPChemDataImporter
                 }
 
                 _log(string.Format("  提取成功：JAA {0} 条，LCQ {1} 条。", jaaAdded, lcqAdded));
+                if (jaaAdded > 0)
+                {
+                    _log(string.Format("  [列映射] NH3={0} | H2(在线表)={1} | H2(手工)={2}",
+                        FormatColList(colsJaaNh3), FormatColList(colsJaaH2Online), FormatColList(colsJaaH2Manual)));
+                }
             }
             finally
             {
@@ -308,10 +323,52 @@ namespace NPPChemDataImporter
             return -1;
         }
 
+        private static List<int> FindAllCols(string[] headers, Func<string, bool> predicate)
+        {
+            var list = new List<int>();
+            for (int c = 1; c < headers.Length; c++)
+            {
+                if (!string.IsNullOrEmpty(headers[c]) && predicate(headers[c])) list.Add(c);
+            }
+            return list;
+        }
+
+        private static List<int> DistinctAppendCols(List<int> primary, List<int> secondary)
+        {
+            var res = new List<int>();
+            foreach (int c in primary) if (c > 0 && !res.Contains(c)) res.Add(c);
+            foreach (int c in secondary) if (c > 0 && !res.Contains(c)) res.Add(c);
+            return res;
+        }
+
+        private static bool ContainsIgnoreCase(string text, string value)
+        {
+            return !string.IsNullOrEmpty(text) && text.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static string GetCellStr(object[,] data, int r, int col)
         {
             if (col <= 0) return "";
             return ExcelHelper.SafeTrim(data[r, col]);
+        }
+
+        private static string GetFirstValidCellStr(object[,] data, int r, List<int> cols)
+        {
+            if (cols == null) return "";
+            string firstNonEmpty = "";
+            foreach (int c in cols)
+            {
+                string v = GetCellStr(data, r, c);
+                if (!string.IsNullOrEmpty(v) && string.IsNullOrEmpty(firstNonEmpty)) firstNonEmpty = v;
+                if (!ExcelHelper.IsEmptyOrPlaceholder(v)) return v;
+            }
+            return firstNonEmpty;
+        }
+
+        private static string FormatColList(List<int> cols)
+        {
+            if (cols == null || cols.Count == 0) return "未匹配!";
+            return string.Join(",", cols.Select(c => "C" + c + "(" + ExcelHelper.ColumnIndexToLetter(c) + ")").ToArray());
         }
 
         private static int ParseBlowdownChannel(string devCode, string devName)
@@ -960,7 +1017,7 @@ namespace NPPChemDataImporter
                         continue;
                     }
 
-                    int leftAdded = 0, rightAdded = 0;
+                    int leftAdded = 0, rightAdded = 0, rightUpdated = 0;
 
                     // --- A. 左侧区（A~F 列，每日 1 行：Cl-, F-, SO42-, 总碱金属, H3BO3） ---
                     foreach (var dayGrp in mg.GroupBy(x => x.SampleDate.Day).OrderBy(g => g.Key))
@@ -1006,44 +1063,80 @@ namespace NPPChemDataImporter
                         }
                     }
 
-                    // --- B. 右侧区（H~J 列，每日约 3 次：日期, H2(在线表), NH3） ---
-                    // 先读取已有右侧数据行
-                    int lastRightRow = 2;
-                    int lastEmptyDateRow = -1;
-                    DateTime lastEmptyDate = DateTime.MinValue;
-                    DateTime maxRightDate = DateTime.MinValue;
-                    var existingRightList = new List<Tuple<DateTime, double, double>>();
-                    var existingCountByDate = new Dictionary<DateTime, int>();
+                    // --- B. 右侧区（默认 H~J 列，自动按表头动态定位：取样日期, H2(在线表), NH3） ---
+                    int colRightDate = 8, colRightH2 = 9, colRightNh3 = 10, rightDataStartRow = 3;
+                    DetectPrimaryRightColumns(ws, out colRightDate, out colRightH2, out colRightNh3, out rightDataStartRow);
 
-                    int maxScanR = Math.Max(110, (int)ws.UsedRange.Rows.Count + 5);
-                    for (int r = 3; r <= maxScanR; r++)
+                    int targetYear = mg.Select(x => x.SampleDate.Year).OrderByDescending(y => y).FirstOrDefault();
+                    int lastRightRow = rightDataStartRow - 1;
+                    DateTime maxRightDate = DateTime.MinValue;
+                    DateTime minRightDate = DateTime.MaxValue;
+                    var existingEntries = new List<ExistingRightEntry>();
+                    var existingCountByDate = new Dictionary<DateTime, int>();
+                    var emptyRowsByDate = new Dictionary<DateTime, Queue<int>>();
+
+                    int maxScanR = Math.Max(120, (int)ws.UsedRange.Rows.Count + 10);
+                    object[,] rightBlock = (object[,])ws.Range[ws.Cells[1, colRightDate], ws.Cells[maxScanR, colRightNh3]].Value2;
+                    int h2Offset = colRightH2 - colRightDate + 1;
+                    int nh3Offset = colRightNh3 - colRightDate + 1;
+
+                    for (int r = rightDataStartRow; r <= maxScanR; r++)
                     {
                         DateTime dt;
-                        if (ExcelHelper.TryParseDate(ws.Cells[r, 8].Value2, out dt))
+                        bool hasDate = ExcelHelper.TryParseDate(rightBlock[r, 1], out dt, targetYear);
+                        double h2v = -1, nh3v = -1;
+                        bool hasH2Cell = ExcelHelper.TryParseNumeric(ExcelHelper.SafeTrim(rightBlock[r, h2Offset]), true, out h2v);
+                        bool hasNh3Cell = ExcelHelper.TryParseNumeric(ExcelHelper.SafeTrim(rightBlock[r, nh3Offset]), true, out nh3v);
+
+                        if (!hasDate)
                         {
-                            double h2v = -1, nh3v = -1;
-                            bool hasH2Cell = ExcelHelper.TryParseNumeric(ExcelHelper.SafeTrim(ws.Cells[r, 9].Value2), true, out h2v);
-                            bool hasNh3Cell = ExcelHelper.TryParseNumeric(ExcelHelper.SafeTrim(ws.Cells[r, 10].Value2), true, out nh3v);
-
-                            if (!hasH2Cell && !hasNh3Cell)
-                            {
-                                // 记录带日期但尚未填数据的空槽行（如 2#11月 R89）
-                                lastEmptyDateRow = r;
-                                lastEmptyDate = dt;
-                                continue;
-                            }
-
-                            lastRightRow = r;
-                            if (dt > maxRightDate) maxRightDate = dt;
-                            existingRightList.Add(Tuple.Create(dt, hasH2Cell ? Math.Round(h2v, 3) : -1, hasNh3Cell ? Math.Round(nh3v, 3) : -1));
-                            if (!existingCountByDate.ContainsKey(dt)) existingCountByDate[dt] = 0;
-                            existingCountByDate[dt]++;
+                            // 若日期缺失但已有数值，避免后续写入覆盖
+                            if (hasH2Cell || hasNh3Cell) lastRightRow = Math.Max(lastRightRow, r);
+                            continue;
                         }
+
+                        // 若日期属于当年当月（或跨年误填但月份一致），标准化年份以便匹配
+                        if (dt.Month == mg.Key.Month && dt.Year != targetYear && targetYear > 2000)
+                        {
+                            int safeDay = Math.Min(dt.Day, DateTime.DaysInMonth(targetYear, dt.Month));
+                            dt = new DateTime(targetYear, dt.Month, safeDay);
+                        }
+
+                        if (!hasH2Cell && !hasNh3Cell)
+                        {
+                            // 记录所有带日期但尚未填数据的空槽行（支持预填多天/整月日期的模板）
+                            if (dt.Month == mg.Key.Month)
+                            {
+                                if (!emptyRowsByDate.ContainsKey(dt)) emptyRowsByDate[dt] = new Queue<int>();
+                                emptyRowsByDate[dt].Enqueue(r);
+                            }
+                            continue;
+                        }
+
+                        lastRightRow = Math.Max(lastRightRow, r);
+                        if (dt.Month == mg.Key.Month)
+                        {
+                            if (dt > maxRightDate) maxRightDate = dt;
+                            if (dt < minRightDate) minRightDate = dt;
+                        }
+
+                        var entry = new ExistingRightEntry
+                        {
+                            Row = r,
+                            Date = dt,
+                            HasH2 = hasH2Cell,
+                            H2 = hasH2Cell ? Math.Round(h2v, 3) : -1,
+                            HasNh3 = hasNh3Cell,
+                            Nh3 = hasNh3Cell ? Math.Round(nh3v, 3) : -1
+                        };
+                        existingEntries.Add(entry);
+                        if (!existingCountByDate.ContainsKey(dt)) existingCountByDate[dt] = 0;
+                        existingCountByDate[dt]++;
                     }
 
-                    // 筛选有 NH3 的固定班次记录（同时处理 H2 在线表为 '/' 时匹配同班次手工 H2）
-                    var nh3Recs = mg
-                        .Where(x => !ExcelHelper.IsEmptyOrPlaceholder(x.NH3))
+                    // 筛选有 NH3 或有 H2(在线表) 的常规记录（不再丢弃仅含 H2(在线表) 的班次）
+                    var rightCandidates = mg
+                        .Where(x => !ExcelHelper.IsEmptyOrPlaceholder(x.NH3) || !ExcelHelper.IsEmptyOrPlaceholder(x.H2Online))
                         .OrderBy(x => x.SampleDateTime)
                         .ToList();
 
@@ -1052,10 +1145,12 @@ namespace NPPChemDataImporter
                         .ToList();
 
                     int writeRightRow = lastRightRow;
-                    foreach (var rec in nh3Recs)
+                    int skipOld = 0, skipDup = 0;
+
+                    foreach (var rec in rightCandidates)
                     {
-                        double nh3Val;
-                        if (!ExcelHelper.TryParseNumeric(rec.NH3, true, out nh3Val)) continue;
+                        double nh3Val = 0;
+                        bool hasNh3 = ExcelHelper.TryParseNumeric(rec.NH3, true, out nh3Val);
 
                         double h2Val = 0;
                         bool hasH2 = ExcelHelper.TryParseNumeric(rec.H2Online, true, out h2Val);
@@ -1065,9 +1160,9 @@ namespace NPPChemDataImporter
                         }
                         if (!hasH2)
                         {
-                            // 在同机组 60 分钟内查找手工 H2 临时任务
+                            // 在同机组 90 分钟内查找手工 H2 临时任务
                             var nearManual = manualH2Pool
-                                .Where(m => Math.Abs((m.SampleDateTime - rec.SampleDateTime).TotalMinutes) <= 60)
+                                .Where(m => Math.Abs((m.SampleDateTime - rec.SampleDateTime).TotalMinutes) <= 90)
                                 .OrderBy(m => Math.Abs((m.SampleDateTime - rec.SampleDateTime).TotalMinutes))
                                 .FirstOrDefault();
                             if (nearManual != null)
@@ -1076,71 +1171,170 @@ namespace NPPChemDataImporter
                             }
                         }
 
-                        // 如果日期早于已有最大日期，跳过（不回插历史月份中间）
-                        if (rec.SampleDate < maxRightDate)
-                        {
-                            summary.SkippedCount++;
-                            continue;
-                        }
+                        if (!hasNh3 && !hasH2) continue;
 
-                        // 若该日已录满 3 班（早/中/夜），跳过（避免因历史手工抄错小数位造成重复追加）
-                        if (rec.SampleDate == maxRightDate && existingCountByDate.ContainsKey(rec.SampleDate) && existingCountByDate[rec.SampleDate] >= 3)
-                        {
-                            summary.SkippedCount++;
-                            continue;
-                        }
-
-                        // 去重检查：若已有记录中存在日期差 <= 1 天且 (H2, NH3) 相同的记录（兼容 00:00 跨零点夜班归属前一天）
                         double rH2 = hasH2 ? Math.Round(h2Val, 3) : -1;
-                        double rNh3 = Math.Round(nh3Val, 3);
-                        bool isDup = existingRightList.Any(e =>
-                            Math.Abs((e.Item1 - rec.SampleDate).TotalDays) <= 1.0 &&
-                            Math.Abs(e.Item3 - rNh3) < 0.005 &&
-                            (!hasH2 || Math.Abs(e.Item2 - rH2) < 0.005));
+                        double rNh3 = hasNh3 ? Math.Round(nh3Val, 3) : -1;
 
-                        if (isDup)
+                        // 1) 精确匹配已有记录（日期差 <= 1 天以兼容 00:00 跨零点夜班归属前一天）
+                        var exactDup = existingEntries.FirstOrDefault(e =>
+                            Math.Abs((e.Date - rec.SampleDate).TotalDays) <= 1.0 &&
+                            (!hasNh3 || (e.HasNh3 && Math.Abs(e.Nh3 - rNh3) < 0.005)) &&
+                            (!hasH2 || (e.HasH2 && Math.Abs(e.H2 - rH2) < 0.005)) &&
+                            ((hasNh3 && e.HasNh3) || (hasH2 && e.HasH2)));
+
+                        if (exactDup != null)
                         {
-                            summary.SkippedCount++;
+                            // 若目标行只缺其中一列，就地补全！
+                            bool patched = false;
+                            if (hasH2 && !exactDup.HasH2)
+                            {
+                                ws.Cells[exactDup.Row, colRightH2].Value2 = h2Val;
+                                exactDup.HasH2 = true; exactDup.H2 = rH2;
+                                patched = true;
+                            }
+                            if (hasNh3 && !exactDup.HasNh3)
+                            {
+                                ws.Cells[exactDup.Row, colRightNh3].Value2 = nh3Val;
+                                exactDup.HasNh3 = true; exactDup.Nh3 = rNh3;
+                                patched = true;
+                            }
+                            exactDup.Matched = true;
+                            if (patched) { rightUpdated++; summary.UpdatedCount++; }
+                            else { skipDup++; summary.SkippedCount++; }
                             continue;
                         }
 
-                        // 若存在同日期的空槽行，优先复用该行
-                        if (lastEmptyDateRow > 0 && lastEmptyDate == rec.SampleDate)
+                        // 2) 检查同日（或跨零点前一日）是否存在“一列相同、另一列缺失”的可补全行
+                        var partialMatch = existingEntries.FirstOrDefault(e =>
+                            Math.Abs((e.Date - rec.SampleDate).TotalDays) <= 1.0 &&
+                            ((hasNh3 && e.HasNh3 && Math.Abs(e.Nh3 - rNh3) < 0.005 && !e.HasH2 && hasH2) ||
+                             (hasH2 && e.HasH2 && Math.Abs(e.H2 - rH2) < 0.005 && !e.HasNh3 && hasNh3)));
+
+                        if (partialMatch != null)
                         {
-                            writeRightRow = lastEmptyDateRow;
-                            lastEmptyDateRow = -1;
+                            if (hasH2 && !partialMatch.HasH2)
+                            {
+                                ws.Cells[partialMatch.Row, colRightH2].Value2 = h2Val;
+                                partialMatch.HasH2 = true; partialMatch.H2 = rH2;
+                            }
+                            if (hasNh3 && !partialMatch.HasNh3)
+                            {
+                                ws.Cells[partialMatch.Row, colRightNh3].Value2 = nh3Val;
+                                partialMatch.HasNh3 = true; partialMatch.Nh3 = rNh3;
+                            }
+                            partialMatch.Matched = true;
+                            rightUpdated++; summary.UpdatedCount++;
+                            continue;
+                        }
+
+                        // 3) 检查同日是否存在“另一列相同、但其中一列数值不同”的行（如手工抄错 8.99 vs 7.99）
+                        int sameDayCount = existingCountByDate.ContainsKey(rec.SampleDate) ? existingCountByDate[rec.SampleDate] : 0;
+                        if (sameDayCount > 0)
+                        {
+                            var conflictRow = existingEntries.FirstOrDefault(e =>
+                                !e.Matched && e.Date == rec.SampleDate &&
+                                ((hasH2 && e.HasH2 && Math.Abs(e.H2 - rH2) < 0.005 && hasNh3 && e.HasNh3 && Math.Abs(e.Nh3 - rNh3) >= 0.005) ||
+                                 (hasNh3 && e.HasNh3 && Math.Abs(e.Nh3 - rNh3) < 0.005 && hasH2 && e.HasH2 && Math.Abs(e.H2 - rH2) >= 0.005)));
+
+                            if (conflictRow != null && sameDayCount >= 3)
+                            {
+                                conflictRow.Matched = true;
+                                if (config.OverwriteExistingPrimaryRightValues)
+                                {
+                                    if (hasH2) { ws.Cells[conflictRow.Row, colRightH2].Value2 = h2Val; conflictRow.H2 = rH2; }
+                                    if (hasNh3) { ws.Cells[conflictRow.Row, colRightNh3].Value2 = nh3Val; conflictRow.Nh3 = rNh3; }
+                                    rightUpdated++; summary.UpdatedCount++;
+                                    _log(string.Format("  [{0}] 覆盖更新 R{1} ({2:yyyy.MM.dd}): H2={3}, NH3={4}",
+                                        expectedSheet, conflictRow.Row, rec.SampleDate, hasH2 ? h2Val.ToString() : "-", hasNh3 ? nh3Val.ToString() : "-"));
+                                }
+                                else
+                                {
+                                    skipDup++; summary.SkippedCount++;
+                                }
+                                continue;
+                            }
+                        }
+
+                        // 4) 若该日期存在预填日期但数值为空的槽位行，优先直接填入（无论是否早于 maxRightDate）
+                        bool hasEmptySlot = emptyRowsByDate.ContainsKey(rec.SampleDate) && emptyRowsByDate[rec.SampleDate].Count > 0;
+                        if (!hasEmptySlot && maxRightDate != DateTime.MinValue && rec.SampleDate < maxRightDate)
+                        {
+                            // 若该日已有记录，说明属于已录完的历史日期，跳过避免重复追加
+                            if (sameDayCount > 0)
+                            {
+                                skipOld++; summary.SkippedCount++;
+                                continue;
+                            }
+                            // 若该日完全没有记录，且属于已开始录入区间的漏录日（或跨零点 00:00 班次除外），允许补录
+                            if (rec.SampleDate < minRightDate && rec.SampleDate.Day < minRightDate.Day)
+                            {
+                                // 可能是月初停机/大修无数据，但源表有就补录；如果是 00:00 跨零点且后一日无数据则照常补录
+                            }
+                        }
+
+                        int targetRow;
+                        if (hasEmptySlot)
+                        {
+                            targetRow = emptyRowsByDate[rec.SampleDate].Dequeue();
+                            if (targetRow > writeRightRow) writeRightRow = targetRow;
                         }
                         else
                         {
                             writeRightRow = Math.Max(writeRightRow, lastRightRow) + 1;
+                            targetRow = writeRightRow;
                         }
 
-                        ws.Cells[writeRightRow, 8].Value2 = rec.SampleDate.ToString("yyyy.MM.dd");
-                        if (hasH2) ws.Cells[writeRightRow, 9].Value2 = h2Val;
-                        ws.Cells[writeRightRow, 10].Value2 = nh3Val;
+                        ws.Cells[targetRow, colRightDate].Value2 = rec.SampleDate.ToString("yyyy.MM.dd");
+                        if (hasH2) ws.Cells[targetRow, colRightH2].Value2 = h2Val;
+                        if (hasNh3) ws.Cells[targetRow, colRightNh3].Value2 = nh3Val;
 
-                        existingRightList.Add(Tuple.Create(rec.SampleDate, rH2, rNh3));
+                        existingEntries.Add(new ExistingRightEntry
+                        {
+                            Row = targetRow,
+                            Date = rec.SampleDate,
+                            HasH2 = hasH2,
+                            H2 = rH2,
+                            HasNh3 = hasNh3,
+                            Nh3 = rNh3,
+                            Matched = true
+                        });
                         if (!existingCountByDate.ContainsKey(rec.SampleDate)) existingCountByDate[rec.SampleDate] = 0;
                         existingCountByDate[rec.SampleDate]++;
                         rightAdded++;
                         summary.AddedCount++;
                     }
 
-                    if (rightAdded > 0 && config.UpdateChartRanges && lastRightRow >= 3)
+                    if ((rightAdded > 0 || rightUpdated > 0) && config.UpdateChartRanges && lastRightRow >= rightDataStartRow && writeRightRow > lastRightRow)
                     {
                         ExcelHelper.ExtendChartSeriesEndRow(ws, lastRightRow, writeRightRow, _log);
                     }
 
-                    if (leftAdded > 0 || rightAdded > 0)
+                    if (leftAdded > 0 || rightAdded > 0 || rightUpdated > 0)
                     {
-                        _log(string.Format("  [{0}] 左侧常规指标新增 {1} 天，右侧 H2/NH3 新增 {2} 条。",
-                            expectedSheet, leftAdded, rightAdded));
+                        _log(string.Format("  [{0}] 左侧常规指标新增 {1} 天，右侧({2}/{3}/{4}) H2/NH3 新增 {5} 条、补全/更新 {6} 条。",
+                            expectedSheet, leftAdded,
+                            ExcelHelper.ColumnIndexToLetter(colRightDate),
+                            ExcelHelper.ColumnIndexToLetter(colRightH2),
+                            ExcelHelper.ColumnIndexToLetter(colRightNh3),
+                            rightAdded, rightUpdated));
+                    }
+                    else if (rightCandidates.Count > 0 && mg.Key.Month == normalRecs.Max(x => x.SampleDate.Month))
+                    {
+                        _log(string.Format("  [{0}] 右侧({1}/{2}/{3}) 无新增/更新（源候选 {4} 条：重复跳过 {5}，已有历史日跳过 {6}，最新已有日期 {7}）。",
+                            expectedSheet,
+                            ExcelHelper.ColumnIndexToLetter(colRightDate),
+                            ExcelHelper.ColumnIndexToLetter(colRightH2),
+                            ExcelHelper.ColumnIndexToLetter(colRightNh3),
+                            rightCandidates.Count, skipDup, skipOld,
+                            maxRightDate == DateTime.MinValue ? "无" : maxRightDate.ToString("yyyy-MM-dd")));
                     }
                 }
 
                 wb.Save();
                 summary.Success = true;
-                summary.Message = string.Format("新增 {0} 项，跳过已有 {1} 项", summary.AddedCount, summary.SkippedCount);
+                summary.Message = string.Format("新增 {0} 项，更新/补全 {1} 项，跳过 {2} 项",
+                    summary.AddedCount, summary.UpdatedCount, summary.SkippedCount);
             }
             catch (Exception ex)
             {
@@ -1162,6 +1356,70 @@ namespace NPPChemDataImporter
             if (!ExcelHelper.IsEmptyOrPlaceholder(ExcelHelper.SafeTrim(ws.Cells[row, col].Value2))) return false;
             ws.Cells[row, col].Value2 = val;
             return true;
+        }
+
+        private class ExistingRightEntry
+        {
+            public int Row;
+            public DateTime Date;
+            public bool HasH2;
+            public double H2;
+            public bool HasNh3;
+            public double Nh3;
+            public bool Matched;
+        }
+
+        /// <summary>
+        /// 在工作表前 3 行动态定位右侧“取样日期 | H2(在线表) | NH3”三列位置（默认兜底 8, 9, 10）
+        /// </summary>
+        private static void DetectPrimaryRightColumns(dynamic ws, out int colDate, out int colH2, out int colNh3, out int dataStartRow)
+        {
+            colDate = 8;
+            colH2 = 9;
+            colNh3 = 10;
+            dataStartRow = 3;
+
+            int maxCol = Math.Min(25, Math.Max(12, (int)ws.UsedRange.Columns.Count));
+            for (int r = 1; r <= 3; r++)
+            {
+                int foundH2 = -1, foundNh3 = -1, foundDate = -1;
+                for (int c = 1; c <= maxCol; c++)
+                {
+                    string h = ExcelHelper.NormalizeHeader(ws.Cells[r, c].Value2);
+                    if (string.IsNullOrEmpty(h)) continue;
+                    if (foundH2 < 0 && c >= 6 && ContainsIgnoreCase(h, "H2") && !ContainsIgnoreCase(h, "H3BO3"))
+                    {
+                        foundH2 = c;
+                    }
+                    else if (c >= 6 && ContainsIgnoreCase(h, "NH3"))
+                    {
+                        foundNh3 = c;
+                    }
+                }
+                if (foundH2 > 1)
+                {
+                    // 在 foundH2 左侧寻找“取样日期”或“日期”
+                    for (int c = foundH2 - 1; c >= Math.Max(1, foundH2 - 3); c--)
+                    {
+                        string h = ExcelHelper.NormalizeHeader(ws.Cells[r, c].Value2);
+                        if (h.Contains("日期")) { foundDate = c; break; }
+                    }
+                    if (foundDate < 0) foundDate = foundH2 - 1;
+                    if (foundNh3 < 0) foundNh3 = foundH2 + 1;
+
+                    colDate = foundDate;
+                    colH2 = foundH2;
+                    colNh3 = foundNh3;
+                    dataStartRow = r + 1;
+                    // 若下一行为单位行（含 mg/L）或为空，再下移一行
+                    string nextH2 = ExcelHelper.NormalizeHeader(ws.Cells[dataStartRow, colH2].Value2);
+                    if (ContainsIgnoreCase(nextH2, "mg/L") || nextH2.Contains("单位"))
+                    {
+                        dataStartRow++;
+                    }
+                    return;
+                }
+            }
         }
 
         #endregion

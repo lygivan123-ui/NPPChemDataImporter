@@ -45,6 +45,7 @@ namespace NPPChemDataImporter
                 else if (key.Equals("--outDir", StringComparison.OrdinalIgnoreCase)) { config.OutputDirectory = val; i++; }
                 else if (key.Equals("--log", StringComparison.OrdinalIgnoreCase)) { logFile = val; i++; }
                 else if (key.Equals("--overwrite", StringComparison.OrdinalIgnoreCase)) { config.OverwriteOriginal = true; }
+                else if (key.Equals("--overwrite-right", StringComparison.OrdinalIgnoreCase)) { config.OverwriteExistingPrimaryRightValues = true; }
                 else if (key.Equals("--all-power", StringComparison.OrdinalIgnoreCase)) { config.PreferFullPowerForTotalIodine = false; }
             }
 

@@ -27,6 +27,7 @@ namespace NPPChemDataImporter
         private Button _btnBrowseOutputDir;
         private CheckBox _chkPreferFullPower;
         private CheckBox _chkUpdateCharts;
+        private CheckBox _chkOverwriteRightValues;
 
         private Button _btnStart;
         private Button _btnOpenOutput;
@@ -44,7 +45,7 @@ namespace NPPChemDataImporter
 
         private void InitializeUI()
         {
-            Text = "核电化学/放化数据自动导入工具 v1.0";
+            Text = "核电化学/放化数据自动导入工具 v1.0.1";
             Size = new Size(880, 740);
             MinimumSize = new Size(820, 680);
             StartPosition = FormStartPosition.CenterScreen;
@@ -174,6 +175,7 @@ namespace NPPChemDataImporter
 
             _chkPreferFullPower = new CheckBox { Text = "总碘图同日多条数据时优先取满功率(100%)", Checked = true, AutoSize = true };
             _chkUpdateCharts = new CheckBox { Text = "自动扩展趋势图 Series 数据区域", Checked = true, AutoSize = true };
+            _chkOverwriteRightValues = new CheckBox { Text = "覆盖更新已有的 H2(在线表)/NH3 数值", Checked = false, AutoSize = true };
 
             optLayout.Controls.Add(_rbOutputDir, 0, 0);
             optLayout.Controls.Add(_txtOutputDir, 1, 0);
@@ -181,6 +183,7 @@ namespace NPPChemDataImporter
             optLayout.Controls.Add(_rbOverwrite, 0, 1);
             optLayout.Controls.Add(_chkPreferFullPower, 1, 1);
             optLayout.Controls.Add(_chkUpdateCharts, 0, 2);
+            optLayout.Controls.Add(_chkOverwriteRightValues, 1, 2);
 
             grpOpt.Controls.Add(optLayout);
             mainLayout.Controls.Add(grpOpt, 0, 2);
@@ -330,7 +333,8 @@ namespace NPPChemDataImporter
                 OverwriteOriginal = _rbOverwrite.Checked,
                 OutputDirectory = _txtOutputDir.Text.Trim(),
                 PreferFullPowerForTotalIodine = _chkPreferFullPower.Checked,
-                UpdateChartRanges = _chkUpdateCharts.Checked
+                UpdateChartRanges = _chkUpdateCharts.Checked,
+                OverwriteExistingPrimaryRightValues = _chkOverwriteRightValues.Checked
             };
 
             SavePaths();

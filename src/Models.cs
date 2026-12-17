@@ -36,6 +36,11 @@ namespace NPPChemDataImporter
         public bool UpdateChartRanges { get; set; }
 
         /// <summary>
+        /// 是否允许覆盖更新一回路指标表右侧已有的 H2(在线表)/NH3 数值（默认 false：仅新增和补全空缺单元格）
+        /// </summary>
+        public bool OverwriteExistingPrimaryRightValues { get; set; }
+
+        /// <summary>
         /// 可选起止日期过滤
         /// </summary>
         public DateTime? StartDate { get; set; }

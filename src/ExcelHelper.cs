@@ -55,7 +55,39 @@ namespace NPPChemDataImporter
             string s = Convert.ToString(val) ?? "";
             s = Regex.Replace(s, @"\r?\n", " ");
             s = Regex.Replace(s, @"\s+", " ");
-            return s.Trim();
+            return NormalizeChemText(s).Trim();
+        }
+
+        /// <summary>
+        /// 将化学式下标数字、全角括号及符号归一化为标准 ASCII，便于表头匹配
+        /// </summary>
+        public static string NormalizeChemText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s
+                .Replace('（', '(').Replace('）', ')')
+                .Replace('＋', '+').Replace('－', '-')
+                .Replace('₀', '0').Replace('₁', '1').Replace('₂', '2').Replace('₃', '3').Replace('₄', '4')
+                .Replace('₅', '5').Replace('₆', '6').Replace('₇', '7').Replace('₈', '8').Replace('₉', '9')
+                .Replace('⁰', '0').Replace('¹', '1').Replace('²', '2').Replace('³', '3')
+                .Replace('⁻', '-').Replace('⁺', '+')
+                .Replace("　", " ");
+        }
+
+        /// <summary>
+        /// 将 1-based 列号转换为 Excel 列字母（如 8 -> H）
+        /// </summary>
+        public static string ColumnIndexToLetter(int col)
+        {
+            if (col <= 0) return "?";
+            string res = "";
+            while (col > 0)
+            {
+                int rem = (col - 1) % 26;
+                res = (char)('A' + rem) + res;
+                col = (col - 1) / 26;
+            }
+            return res;
         }
 
         public static string SafeTrim(object val)
@@ -90,9 +122,9 @@ namespace NPPChemDataImporter
         }
 
         /// <summary>
-        /// 解析 Excel 单元格中的日期（支持 OADate 序列号、DateTime、yyyy-MM-dd、yyyy/M/d、yyyy.M.d 等）
+        /// 解析 Excel 单元格中的日期（支持 OADate 序列号、DateTime、yyyy-MM-dd、yyyy/M/d、yyyy.M.d、yyyy年M月d日、M月d日 等）
         /// </summary>
-        public static bool TryParseDate(object raw, out DateTime date)
+        public static bool TryParseDate(object raw, out DateTime date, int defaultYear = 0)
         {
             date = DateTime.MinValue;
             if (raw == null) return false;
@@ -130,6 +162,45 @@ namespace NPPChemDataImporter
                     return true;
                 }
                 catch { }
+            }
+
+            // 兼容中文日期（2026年12月1日、12月1日）
+            Match mCn = Regex.Match(s, @"^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?");
+            if (mCn.Success)
+            {
+                int y = int.Parse(mCn.Groups[1].Value);
+                int mo = int.Parse(mCn.Groups[2].Value);
+                int dy = int.Parse(mCn.Groups[3].Value);
+                if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= DateTime.DaysInMonth(y, mo))
+                {
+                    date = new DateTime(y, mo, dy);
+                    return true;
+                }
+            }
+            if (defaultYear > 2000)
+            {
+                Match mShortCn = Regex.Match(s, @"^(\d{1,2})\s*月\s*(\d{1,2})\s*日?$");
+                if (mShortCn.Success)
+                {
+                    int mo = int.Parse(mShortCn.Groups[1].Value);
+                    int dy = int.Parse(mShortCn.Groups[2].Value);
+                    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= DateTime.DaysInMonth(defaultYear, mo))
+                    {
+                        date = new DateTime(defaultYear, mo, dy);
+                        return true;
+                    }
+                }
+                Match mShort = Regex.Match(s, @"^(\d{1,2})[./-](\d{1,2})$");
+                if (mShort.Success)
+                {
+                    int mo = int.Parse(mShort.Groups[1].Value);
+                    int dy = int.Parse(mShort.Groups[2].Value);
+                    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= DateTime.DaysInMonth(defaultYear, mo))
+                    {
+                        date = new DateTime(defaultYear, mo, dy);
+                        return true;
+                    }
+                }
             }
 
             // 统一分隔符
