@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -12,6 +13,9 @@ namespace NPPChemDataImporter
     /// </summary>
     public static class ExcelHelper
     {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
         public static dynamic CreateExcelApp()
         {
             Type excelType = Type.GetTypeFromProgID("Excel.Application");
@@ -30,13 +34,45 @@ namespace NPPChemDataImporter
         public static void SafeQuitExcel(dynamic app)
         {
             if (app == null) return;
+            uint excelPid = 0;
+            try
+            {
+                int hwnd = (int)app.Hwnd;
+                if (hwnd != 0) GetWindowThreadProcessId(new IntPtr(hwnd), out excelPid);
+            }
+            catch { }
+
             try { app.DisplayAlerts = false; } catch { }
             try { app.Quit(); } catch { }
             try { Marshal.FinalReleaseComObject(app); } catch { }
+            app = null;
+
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
             GC.WaitForPendingFinalizers();
+
+            // 仅针对当前工具自行创建的隐藏 Excel 实例 PID 做退出兜底，绝不影响用户自己打开的 Excel
+            if (excelPid > 0)
+            {
+                try
+                {
+                    using (Process proc = Process.GetProcessById((int)excelPid))
+                    {
+                        if (!proc.HasExited && !proc.WaitForExit(1500))
+                        {
+                            proc.Kill();
+                            proc.WaitForExit(1000);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public static dynamic OpenWorkbookReadOnly(dynamic excel, string path)
+        {
+            return excel.Workbooks.Open(path, 0, true);
         }
 
         public static void SafeCloseWorkbook(dynamic wb, bool saveChanges)

@@ -8,12 +8,50 @@ using System.Text.RegularExpressions;
 namespace NPPChemDataImporter
 {
     /// <summary>
-    /// 核心数据解析与四台账自动导入引擎
+    /// 核心数据解析、预览校验、四台账自动导入与回读验证引擎
     /// </summary>
     public class ImportEngine
     {
         private readonly Action<string> _log;
         private readonly Action<int> _progress;
+
+        private static readonly Dictionary<int, string> NuclideColumnNames = new Dictionary<int, string>
+        {
+            { 6,  "I-131" },
+            { 7,  "I-132" },
+            { 8,  "I-133" },
+            { 9,  "I-134" },
+            { 10, "I-135" },
+            { 11, "SUM(I-131~135)" },
+            { 12, "I131当量活度" },
+            { 13, "总GAMMA" },
+            { 14, "Na-24" },
+            { 15, "K-42" },
+            { 16, "Ar-41" },
+            { 17, "Kr-85M" },
+            { 18, "Kr-87" },
+            { 19, "Kr-88" },
+            { 20, "Xe-133" },
+            { 21, "Xe-135" },
+            { 22, "Xe-135m" },
+            { 23, "Xe-138" },
+            { 24, "Cs-134(T0)" },
+            { 25, "Cs-137(T0)" },
+            { 26, "Cs-138" },
+            { 27, "Cr-51" },
+            { 28, "Mn-54" },
+            { 29, "Fe-59" },
+            { 30, "Co-58" },
+            { 31, "Co-60" },
+            { 32, "Sb-122" },
+            { 33, "Sb-124" },
+            { 34, "Ag-110M" },
+            { 35, "Zn-65" },
+            { 36, "Ru-106" },
+            { 37, "Sb-125" },
+            { 38, "Cs-134(T0+3)" },
+            { 39, "Cs-137(T0+3)" }
+        };
 
         public ImportEngine(Action<string> log, Action<int> progress)
         {
@@ -21,9 +59,395 @@ namespace NPPChemDataImporter
             _progress = progress ?? (p => { });
         }
 
+        /// <summary>
+        /// 正式执行导入（向后兼容接口）
+        /// </summary>
         public List<TargetImportSummary> Execute(ImportConfig config)
         {
+            List<PreviewItem> unused;
+            return RunPipeline(config, false, out unused);
+        }
+
+        /// <summary>
+        /// 正式执行导入并捕获写入项列表（供步骤4执行导入前后回读校验）
+        /// </summary>
+        public List<TargetImportSummary> ExecuteWithCapture(ImportConfig config, out List<PreviewItem> executedItems)
+        {
+            return RunPipeline(config, false, out executedItems);
+        }
+
+        /// <summary>
+        /// 只读模式生成数据预览与异常校验清单（不修改任何文件）
+        /// </summary>
+        public PreviewResult BuildPreview(ImportConfig config)
+        {
+            var result = new PreviewResult();
+            if (config.SourceFiles == null || config.SourceFiles.Count == 0)
+            {
+                throw new InvalidOperationException("请至少选择一个“默认导出结果”源文件。");
+            }
+
+            dynamic excel = null;
+            try
+            {
+                _log("正在启动后台 Microsoft Excel 引擎（只读预览模式）...");
+                _progress(5);
+                excel = ExcelHelper.CreateExcelApp();
+
+                var jaaRecords = new List<JaaRecord>();
+                var lcqRecords = new List<LcqRecord>();
+                LoadAllSources(excel, config, jaaRecords, lcqRecords);
+                result.JaaTotal = jaaRecords.Count;
+                result.LcqTotal = lcqRecords.Count;
+
+                var previewItems = new List<PreviewItem>();
+                RunTargets(excel, config, jaaRecords, lcqRecords, true, previewItems, result.Summaries);
+                result.Items = previewItems;
+
+                _progress(100);
+                _log("只读预览与校验生成完毕。");
+            }
+            finally
+            {
+                ExcelHelper.SafeQuitExcel(excel);
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 检查单个源文件摘要（供步骤1调用）
+        /// </summary>
+        public SourceInfo InspectSource(string filePath)
+        {
+            var list = InspectSources(new[] { filePath });
+            return list.Count > 0 ? list[0] : null;
+        }
+
+        /// <summary>
+        /// 批量检查多个源文件摘要（复用单个 Excel 实例，显著提速）
+        /// </summary>
+        public List<SourceInfo> InspectSources(IEnumerable<string> filePaths)
+        {
+            var results = new List<SourceInfo>();
+            var paths = (filePaths ?? new string[0]).ToList();
+            if (paths.Count == 0) return results;
+
+            dynamic excel = null;
+            try
+            {
+                excel = ExcelHelper.CreateExcelApp();
+                var emptyCfg = new ImportConfig();
+                foreach (var path in paths)
+                {
+                    var info = new SourceInfo
+                    {
+                        FilePath = path,
+                        FileName = Path.GetFileName(path)
+                    };
+                    if (!File.Exists(path))
+                    {
+                        info.SystemTypes = "-";
+                        info.Status = "文件不存在";
+                        info.ErrorMessage = "找不到指定文件";
+                        results.Add(info);
+                        continue;
+                    }
+
+                    try
+                    {
+                        var jaa = new List<JaaRecord>();
+                        var lcq = new List<LcqRecord>();
+                        LoadSourceWorkbook(excel, path, emptyCfg, jaa, lcq, true);
+
+                        info.JaaCount = jaa.Count;
+                        info.LcqCount = lcq.Count;
+                        info.RecordCount = jaa.Count + lcq.Count;
+
+                        if (jaa.Count > 0 && lcq.Count > 0) info.SystemTypes = "混合(JAA+LCQ)";
+                        else if (jaa.Count > 0) info.SystemTypes = "JAA(一回路)";
+                        else if (lcq.Count > 0) info.SystemTypes = "LCQ(排污水)";
+                        else info.SystemTypes = "未识别";
+
+                        var allDates = new List<DateTime>();
+                        var unitSet = new HashSet<int>();
+                        foreach (var r in jaa) { allDates.Add(r.SampleDate); unitSet.Add(r.Unit); }
+                        foreach (var r in lcq) { allDates.Add(r.SampleDate); unitSet.Add(r.Unit); }
+
+                        if (allDates.Count > 0)
+                        {
+                            info.MinDate = allDates.Min();
+                            info.MaxDate = allDates.Max();
+                        }
+                        if (unitSet.Count > 0)
+                        {
+                            info.Units = string.Join(" / ", unitSet.OrderBy(u => u).Select(u => u + "#").ToArray());
+                        }
+                        else
+                        {
+                            info.Units = "-";
+                        }
+
+                        info.Status = info.RecordCount > 0 ? "就绪" : "无有效记录";
+                    }
+                    catch (Exception ex)
+                    {
+                        info.SystemTypes = "读取异常";
+                        info.Status = "读取失败";
+                        info.ErrorMessage = ex.Message;
+                    }
+                    results.Add(info);
+                }
+            }
+            finally
+            {
+                ExcelHelper.SafeQuitExcel(excel);
+            }
+            return results;
+        }
+
+        /// <summary>
+        /// 批量检查四个目标台账文件的存在状态、识别年份及最新寿期工作表名（供步骤2卡片展示）
+        /// </summary>
+        public Dictionary<int, TargetInspectInfo> InspectTargets(string t1, string t2, string t3, string t4)
+        {
+            var dict = new Dictionary<int, TargetInspectInfo>();
+            var pairs = new[]
+            {
+                Tuple.Create(1, t1),
+                Tuple.Create(2, t2),
+                Tuple.Create(3, t3),
+                Tuple.Create(4, t4)
+            };
+
+            bool anyExists = pairs.Any(p => !string.IsNullOrWhiteSpace(p.Item2) && File.Exists(p.Item2));
+            dynamic excel = null;
+            try
+            {
+                if (anyExists) excel = ExcelHelper.CreateExcelApp();
+
+                foreach (var p in pairs)
+                {
+                    int key = p.Item1;
+                    string path = (p.Item2 ?? "").Trim();
+                    var info = new TargetInspectInfo
+                    {
+                        FilePath = path,
+                        Exists = !string.IsNullOrWhiteSpace(path) && File.Exists(path),
+                        FileYear = ExcelHelper.ExtractYearFromFileName(path),
+                        LatestSheets = "-"
+                    };
+
+                    if (info.Exists && excel != null)
+                    {
+                        dynamic wb = null;
+                        try
+                        {
+                            wb = ExcelHelper.OpenWorkbookReadOnly(excel, path);
+                            if (key == 1)
+                            {
+                                dynamic ws1 = ExcelHelper.FindLastWorksheetContaining(wb, "1JAA");
+                                dynamic ws2 = ExcelHelper.FindLastWorksheetContaining(wb, "2JAA");
+                                var names = new List<string>();
+                                if (ws1 != null) names.Add((Convert.ToString(ws1.Name) ?? "").Trim());
+                                if (ws2 != null) names.Add((Convert.ToString(ws2.Name) ?? "").Trim());
+                                info.LatestSheets = names.Count > 0 ? string.Join(" | ", names.ToArray()) : "未找到 JAA 工作表";
+                            }
+                            else if (key == 2)
+                            {
+                                dynamic ws1 = ExcelHelper.FindLastWorksheetContaining(wb, "1JAA放化趋势");
+                                dynamic ws2 = ExcelHelper.FindLastWorksheetContaining(wb, "2JAA放化趋势");
+                                var names = new List<string>();
+                                if (ws1 != null) names.Add((Convert.ToString(ws1.Name) ?? "").Trim());
+                                if (ws2 != null) names.Add((Convert.ToString(ws2.Name) ?? "").Trim());
+                                info.LatestSheets = names.Count > 0 ? string.Join(" | ", names.ToArray()) : "未找到放化趋势工作表";
+                            }
+                            else
+                            {
+                                int wsCount = (int)wb.Worksheets.Count;
+                                int latestMonth = 0;
+                                for (int m = 12; m >= 1; m--)
+                                {
+                                    if (ExcelHelper.FindUnitMonthWorksheet(wb, 1, m) != null ||
+                                        ExcelHelper.FindUnitMonthWorksheet(wb, 2, m) != null)
+                                    {
+                                        latestMonth = m;
+                                        break;
+                                    }
+                                }
+                                info.LatestSheets = latestMonth > 0
+                                    ? string.Format("共 {0} 张表（含 1~{1}月）", wsCount, latestMonth)
+                                    : string.Format("共 {0} 张表", wsCount);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            info.ErrorMessage = ex.Message;
+                            info.LatestSheets = "读取工作表失败";
+                        }
+                        finally
+                        {
+                            ExcelHelper.SafeCloseWorkbook(wb, false);
+                        }
+                    }
+                    dict[key] = info;
+                }
+            }
+            finally
+            {
+                ExcelHelper.SafeQuitExcel(excel);
+            }
+            return dict;
+        }
+
+        /// <summary>
+        /// 导入完成后，重新只读读取输出文件对应单元格，与 PreviewItem 逐格比对校验
+        /// </summary>
+        public VerifySummary VerifyWrittenResults(List<TargetImportSummary> summaries, List<PreviewItem> previewItems)
+        {
+            var verify = new VerifySummary();
+            if (summaries == null || previewItems == null) return verify;
+
+            var checkItems = previewItems
+                .Where(x => x.Action != PreviewAction.Skip && x.Row > 0 && x.Column > 0)
+                .ToList();
+            if (checkItems.Count == 0) return verify;
+
+            var pathByKey = new Dictionary<int, string>();
+            foreach (var s in summaries)
+            {
+                if (s.Success && !string.IsNullOrWhiteSpace(s.OutputPath) && File.Exists(s.OutputPath))
+                {
+                    pathByKey[s.TargetKey] = s.OutputPath;
+                }
+            }
+
+            dynamic excel = null;
+            try
+            {
+                excel = ExcelHelper.CreateExcelApp();
+                foreach (var targetGroup in checkItems.GroupBy(x => x.TargetKey))
+                {
+                    if (!pathByKey.ContainsKey(targetGroup.Key))
+                    {
+                        foreach (var it in targetGroup)
+                        {
+                            it.ActualValue = "(文件未输出)";
+                            it.VerifyStatus = "不一致";
+                            verify.TotalChecked++;
+                            verify.MismatchCount++;
+                        }
+                        continue;
+                    }
+
+                    string outPath = pathByKey[targetGroup.Key];
+                    dynamic wb = null;
+                    try
+                    {
+                        wb = ExcelHelper.OpenWorkbookReadOnly(excel, outPath);
+                        foreach (var sheetGroup in targetGroup.GroupBy(x => x.Sheet))
+                        {
+                            dynamic ws = FindWorksheetExactOrTrimmed(wb, sheetGroup.Key);
+                            foreach (var it in sheetGroup)
+                            {
+                                verify.TotalChecked++;
+                                if (ws == null)
+                                {
+                                    it.ActualValue = "(工作表缺失)";
+                                    it.VerifyStatus = "不一致";
+                                    verify.MismatchCount++;
+                                    continue;
+                                }
+
+                                object rawVal = ws.Cells[it.Row, it.Column].Value2;
+                                string textVal = ExcelHelper.SafeTrim(ws.Cells[it.Row, it.Column].Text);
+                                string rawStr = ExcelHelper.SafeTrim(rawVal);
+                                it.ActualValue = !string.IsNullOrEmpty(textVal) && !textVal.StartsWith("#") ? textVal : rawStr;
+
+                                bool matched = CompareWrittenCell(it.ExpectedRawValue, it.NewValue, rawVal, textVal);
+                                if (matched)
+                                {
+                                    it.VerifyStatus = "通过";
+                                    verify.PassedCount++;
+                                }
+                                else
+                                {
+                                    it.VerifyStatus = "不一致";
+                                    verify.MismatchCount++;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ExcelHelper.SafeCloseWorkbook(wb, false);
+                    }
+                }
+            }
+            finally
+            {
+                ExcelHelper.SafeQuitExcel(excel);
+            }
+            return verify;
+        }
+
+        private static dynamic FindWorksheetExactOrTrimmed(dynamic wb, string sheetName)
+        {
+            int count = (int)wb.Worksheets.Count;
+            for (int i = 1; i <= count; i++)
+            {
+                dynamic ws = wb.Worksheets.Item(i);
+                string n = Convert.ToString(ws.Name) ?? "";
+                if (string.Equals(n, sheetName, StringComparison.Ordinal)) return ws;
+            }
+            return ExcelHelper.FindWorksheetByTrimmedName(wb, sheetName);
+        }
+
+        private static bool CompareWrittenCell(object expectedRaw, string expectedDisplay, object actualRaw, string actualText)
+        {
+            if (expectedRaw is double)
+            {
+                double expNum = (double)expectedRaw;
+                double actNum;
+                if (actualRaw is double || actualRaw is float || actualRaw is int || actualRaw is long)
+                {
+                    actNum = Convert.ToDouble(actualRaw);
+                    double tol = Math.Max(1e-4, Math.Abs(expNum) * 1e-3);
+                    return Math.Abs(actNum - expNum) <= tol;
+                }
+                if (ExcelHelper.TryParseNumeric(ExcelHelper.SafeTrim(actualRaw), false, out actNum) ||
+                    ExcelHelper.TryParseNumeric(actualText, false, out actNum))
+                {
+                    double tol = Math.Max(1e-4, Math.Abs(expNum) * 1e-3);
+                    return Math.Abs(actNum - expNum) <= tol;
+                }
+                return false;
+            }
+
+            string expStr = (expectedRaw != null ? Convert.ToString(expectedRaw) : expectedDisplay) ?? "";
+            expStr = expStr.Trim();
+            string actRawStr = ExcelHelper.SafeTrim(actualRaw);
+            string actTxtStr = (actualText ?? "").Trim();
+
+            if (string.Equals(expStr, actRawStr, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(expStr, actTxtStr, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // 兼容日期字符串被 Excel 存储为序列号
+            DateTime dExp, dAct;
+            if (ExcelHelper.TryParseDate(expStr, out dExp) &&
+                (ExcelHelper.TryParseDate(actualRaw, out dAct) || ExcelHelper.TryParseDate(actTxtStr, out dAct)))
+            {
+                return dExp.Date == dAct.Date;
+            }
+            return false;
+        }
+
+        private List<TargetImportSummary> RunPipeline(ImportConfig config, bool dryRun, out List<PreviewItem> capturedItems)
+        {
             var results = new List<TargetImportSummary>();
+            capturedItems = new List<PreviewItem>();
             if (config.SourceFiles == null || config.SourceFiles.Count == 0)
             {
                 throw new InvalidOperationException("请至少选择一个“默认导出结果”源文件。");
@@ -38,49 +462,9 @@ namespace NPPChemDataImporter
 
                 var jaaRecords = new List<JaaRecord>();
                 var lcqRecords = new List<LcqRecord>();
+                LoadAllSources(excel, config, jaaRecords, lcqRecords);
 
-                // 1. 读取所有源文件
-                int srcCount = config.SourceFiles.Count;
-                for (int i = 0; i < srcCount; i++)
-                {
-                    string src = config.SourceFiles[i];
-                    if (!File.Exists(src))
-                    {
-                        _log("[警告] 源文件不存在，已跳过: " + src);
-                        continue;
-                    }
-                    _log(string.Format("正在读取源文件 ({0}/{1}): {2}", i + 1, srcCount, Path.GetFileName(src)));
-                    LoadSourceWorkbook(excel, src, config, jaaRecords, lcqRecords);
-                    _progress(5 + (int)(25.0 * (i + 1) / srcCount));
-                }
-
-                _log(string.Format("源文件解析完成：共提取 JAA(一回路) 记录 {0} 条，LCQ(排污水) 记录 {1} 条。",
-                    jaaRecords.Count, lcqRecords.Count));
-
-                // 2. 依次处理四个目标附件
-                if (config.EnableTotalIodine && !string.IsNullOrWhiteSpace(config.TargetTotalIodinePath))
-                {
-                    _progress(35);
-                    results.Add(ProcessTotalIodine(excel, config, jaaRecords));
-                }
-
-                if (config.EnableRadiochem && !string.IsNullOrWhiteSpace(config.TargetRadiochemPath))
-                {
-                    _progress(52);
-                    results.Add(ProcessRadiochem(excel, config, jaaRecords));
-                }
-
-                if (config.EnableBlowdown && !string.IsNullOrWhiteSpace(config.TargetBlowdownPath))
-                {
-                    _progress(70);
-                    results.Add(ProcessBlowdown(excel, config, lcqRecords));
-                }
-
-                if (config.EnablePrimaryChem && !string.IsNullOrWhiteSpace(config.TargetPrimaryChemPath))
-                {
-                    _progress(86);
-                    results.Add(ProcessPrimaryChem(excel, config, jaaRecords));
-                }
+                RunTargets(excel, config, jaaRecords, lcqRecords, dryRun, capturedItems, results);
 
                 _progress(100);
                 _log("全部导入任务执行完毕！");
@@ -92,22 +476,70 @@ namespace NPPChemDataImporter
             return results;
         }
 
+        private void LoadAllSources(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords, List<LcqRecord> lcqRecords)
+        {
+            int srcCount = config.SourceFiles.Count;
+            for (int i = 0; i < srcCount; i++)
+            {
+                string src = config.SourceFiles[i];
+                if (!File.Exists(src))
+                {
+                    _log("[警告] 源文件不存在，已跳过: " + src);
+                    continue;
+                }
+                _log(string.Format("正在读取源文件 ({0}/{1}): {2}", i + 1, srcCount, Path.GetFileName(src)));
+                LoadSourceWorkbook(excel, src, config, jaaRecords, lcqRecords, false);
+                _progress(5 + (int)(25.0 * (i + 1) / srcCount));
+            }
+
+            _log(string.Format("源文件解析完成：共提取 JAA(一回路) 记录 {0} 条，LCQ(排污水) 记录 {1} 条。",
+                jaaRecords.Count, lcqRecords.Count));
+        }
+
+        private void RunTargets(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords, List<LcqRecord> lcqRecords,
+            bool dryRun, List<PreviewItem> previewItems, List<TargetImportSummary> results)
+        {
+            if (config.EnableTotalIodine && !string.IsNullOrWhiteSpace(config.TargetTotalIodinePath))
+            {
+                _progress(35);
+                results.Add(ProcessTotalIodine(excel, config, jaaRecords, dryRun, previewItems));
+            }
+
+            if (config.EnableRadiochem && !string.IsNullOrWhiteSpace(config.TargetRadiochemPath))
+            {
+                _progress(52);
+                results.Add(ProcessRadiochem(excel, config, jaaRecords, dryRun, previewItems));
+            }
+
+            if (config.EnableBlowdown && !string.IsNullOrWhiteSpace(config.TargetBlowdownPath))
+            {
+                _progress(70);
+                results.Add(ProcessBlowdown(excel, config, lcqRecords, dryRun, previewItems));
+            }
+
+            if (config.EnablePrimaryChem && !string.IsNullOrWhiteSpace(config.TargetPrimaryChemPath))
+            {
+                _progress(86);
+                results.Add(ProcessPrimaryChem(excel, config, jaaRecords, dryRun, previewItems));
+            }
+        }
+
         #region 1. 源文件解析
 
         private void LoadSourceWorkbook(dynamic excel, string path, ImportConfig config,
-            List<JaaRecord> jaaList, List<LcqRecord> lcqList)
+            List<JaaRecord> jaaList, List<LcqRecord> lcqList, bool silent)
         {
             dynamic wb = null;
             try
             {
-                wb = excel.Workbooks.Open(path, 0, true);
+                wb = ExcelHelper.OpenWorkbookReadOnly(excel, path);
                 dynamic ws = wb.Worksheets.Item(1);
                 dynamic used = ws.UsedRange;
                 int rows = (int)used.Rows.Count;
                 int cols = (int)used.Columns.Count;
                 if (rows < 3 || cols < 10)
                 {
-                    _log("  [警告] 表格行列数过少，跳过此文件。");
+                    if (!silent) _log("  [警告] 表格行列数过少，跳过此文件。");
                     return;
                 }
 
@@ -145,8 +577,7 @@ namespace NPPChemDataImporter
                 int colDate = FindCol(headers, h => h.Contains("采样完成日期"));
                 int colTime = FindCol(headers, h => h.Contains("采样完成时间"));
 
-                // 判断文件中包含的系统类型（也支持单文件同时含 JAA 和 LCQ）
-                // JAA 特征列（使用多列匹配，自动兼容新旧重复列、独立 NH3/总碱金属/阴离子列、NH3 下标及全角括号）
+                // JAA 特征列（多列匹配，自动兼容新旧重复列、独立 NH3/总碱金属/阴离子列、下标及全角括号）
                 var colsJaaNh3 = DistinctAppendCols(
                     FindAllCols(headers, h => h.Contains("阳离子") && ContainsIgnoreCase(h, "NH3")),
                     FindAllCols(headers, h => ContainsIgnoreCase(h, "NH3") && !h.Contains("加氨"))
@@ -263,7 +694,6 @@ namespace NPPChemDataImporter
                                 string v = GetCellStr(data, r, kv.Key);
                                 if (!ExcelHelper.IsEmptyOrPlaceholder(v)) rec.Nuclides[kv.Value] = v;
                             }
-                            // 兼容部分记录同时含 T0+3 或 T0+1 的情况
                             foreach (var kv in nuclideT0Plus3Map)
                             {
                                 string v = GetCellStr(data, r, kv.Key);
@@ -278,7 +708,7 @@ namespace NPPChemDataImporter
                     else if (sys == "LCQ")
                     {
                         int ch = ParseBlowdownChannel(devCode, devName);
-                        if (ch == 0) continue; // 忽略 KUA50 / KUA51 等非排污水主取样点
+                        if (ch == 0) continue;
 
                         var rec = new LcqRecord
                         {
@@ -301,11 +731,14 @@ namespace NPPChemDataImporter
                     }
                 }
 
-                _log(string.Format("  提取成功：JAA {0} 条，LCQ {1} 条。", jaaAdded, lcqAdded));
-                if (jaaAdded > 0)
+                if (!silent)
                 {
-                    _log(string.Format("  [列映射] NH3={0} | H2(在线表)={1} | H2(手工)={2}",
-                        FormatColList(colsJaaNh3), FormatColList(colsJaaH2Online), FormatColList(colsJaaH2Manual)));
+                    _log(string.Format("  提取成功：JAA {0} 条，LCQ {1} 条。", jaaAdded, lcqAdded));
+                    if (jaaAdded > 0)
+                    {
+                        _log(string.Format("  [列映射] NH3={0} | H2(在线表)={1} | H2(手工)={2}",
+                            FormatColList(colsJaaNh3), FormatColList(colsJaaH2Online), FormatColList(colsJaaH2Manual)));
+                    }
                 }
             }
             finally
@@ -383,7 +816,6 @@ namespace NPPChemDataImporter
 
         private static Dictionary<int, int> BuildNuclideT0Map(string[] headers)
         {
-            // 目标列 6..26 依次对应 I-131..Cs-138
             var patterns = new List<Tuple<int, Func<string, bool>>>
             {
                 Tuple.Create<int, Func<string, bool>>(6,  h => h.Contains("T0") && !h.Contains("T0+") && h.Contains("I-131") && !h.Contains("SUM") && !h.Contains("当量")),
@@ -446,15 +878,56 @@ namespace NPPChemDataImporter
             return map;
         }
 
+        private static void RecordPreview(List<PreviewItem> items, int targetKey, string targetName,
+            string sheet, int row, int col, string colName, PreviewAction action,
+            string oldVal, string newVal, object expectedRaw, DateTime sampleDate, int unit,
+            string reason, string metricType, double? numericValue)
+        {
+            if (items == null) return;
+            bool abnormal = false;
+            string finalReason = reason ?? "";
+            if (action != PreviewAction.Skip && numericValue.HasValue && !string.IsNullOrEmpty(metricType))
+            {
+                string warn;
+                if (ValidationRules.CheckAbnormal(metricType, numericValue.Value, out warn))
+                {
+                    abnormal = true;
+                    finalReason = string.IsNullOrEmpty(finalReason) ? warn : (finalReason + "；" + warn);
+                }
+            }
+            items.Add(new PreviewItem
+            {
+                TargetKey = targetKey,
+                Target = targetName,
+                Sheet = sheet,
+                Row = row,
+                Column = col,
+                ColumnName = colName,
+                Action = action,
+                OldValue = oldVal ?? "",
+                NewValue = newVal ?? "",
+                ExpectedRawValue = expectedRaw,
+                ActualValue = "",
+                VerifyStatus = "",
+                SampleDate = sampleDate,
+                Unit = unit,
+                Reason = finalReason,
+                IsAbnormal = abnormal
+            });
+        }
+
         #endregion
 
         #region 2. 目标附件1：1、2JAA放射性总碘趋势跟踪图.xlsx
 
-        private TargetImportSummary ProcessTotalIodine(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords)
+        private TargetImportSummary ProcessTotalIodine(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords,
+            bool dryRun, List<PreviewItem> previewItems)
         {
-            var summary = new TargetImportSummary { TargetName = "1、2JAA放射性总碘趋势跟踪图" };
+            const int targetKey = 1;
+            const string targetName = "1、2JAA放射性总碘趋势跟踪图";
+            var summary = new TargetImportSummary { TargetKey = targetKey, TargetName = targetName };
             _log("--------------------------------------------------");
-            _log("正在处理目标1：" + Path.GetFileName(config.TargetTotalIodinePath));
+            _log((dryRun ? "正在预览目标1：" : "正在处理目标1：") + Path.GetFileName(config.TargetTotalIodinePath));
 
             if (!File.Exists(config.TargetTotalIodinePath))
             {
@@ -464,14 +937,15 @@ namespace NPPChemDataImporter
                 return summary;
             }
 
-            string workPath = ExcelHelper.PrepareWorkingCopy(
-                config.TargetTotalIodinePath, config.OverwriteOriginal, config.OutputDirectory, _log);
+            string workPath = dryRun
+                ? config.TargetTotalIodinePath
+                : ExcelHelper.PrepareWorkingCopy(config.TargetTotalIodinePath, config.OverwriteOriginal, config.OutputDirectory, _log);
             summary.OutputPath = workPath;
 
             dynamic wb = null;
             try
             {
-                wb = excel.Workbooks.Open(workPath, 0, false);
+                wb = excel.Workbooks.Open(workPath, 0, dryRun);
 
                 for (int unit = 1; unit <= 2; unit++)
                 {
@@ -483,7 +957,6 @@ namespace NPPChemDataImporter
                     }
                     string sheetName = Convert.ToString(ws.Name);
 
-                    // 查找“平均值”所在行
                     int avgRow = -1;
                     int maxScan = Math.Max(60, (int)ws.UsedRange.Rows.Count + 5);
                     for (int r = 2; r <= maxScan; r++)
@@ -515,7 +988,6 @@ namespace NPPChemDataImporter
                         }
                     }
 
-                    // 筛选新增的 SUM(I-131~135) 记录
                     var candidates = jaaRecords
                         .Where(x => x.Unit == unit && !x.IsRetainSample && x.Nuclides.ContainsKey(11))
                         .Where(x => x.SampleDate > lastDate)
@@ -528,14 +1000,8 @@ namespace NPPChemDataImporter
                         foreach (var grp in candidates.GroupBy(x => x.SampleDate))
                         {
                             var fullPower = grp.Where(x => x.PowerPercent.HasValue && x.PowerPercent.Value >= 99.0).ToList();
-                            if (fullPower.Count > 0)
-                            {
-                                toInsert.Add(fullPower.Last());
-                            }
-                            else
-                            {
-                                toInsert.Add(grp.Last());
-                            }
+                            if (fullPower.Count > 0) toInsert.Add(fullPower.Last());
+                            else toInsert.Add(grp.Last());
                         }
                     }
                     else
@@ -543,7 +1009,6 @@ namespace NPPChemDataImporter
                         toInsert.AddRange(candidates);
                     }
 
-                    // 过滤有效数值并去重
                     var finalRows = new List<Tuple<JaaRecord, double>>();
                     foreach (var rec in toInsert)
                     {
@@ -553,6 +1018,9 @@ namespace NPPChemDataImporter
                         if (existingKeys.Contains(key))
                         {
                             summary.SkippedCount++;
+                            RecordPreview(previewItems, targetKey, targetName, sheetName, 0, 2, "SUM(I-131~135)",
+                                PreviewAction.Skip, val.ToString("0.00E+00"), val.ToString("0.00E+00"), null,
+                                rec.SampleDate, unit, "同日同值已存在", null, null);
                             continue;
                         }
                         existingKeys.Add(key);
@@ -565,68 +1033,80 @@ namespace NPPChemDataImporter
                         continue;
                     }
 
-                    // 在 avgRow 之前插入行（Excel 自动下移平均值行与相对误差行）
                     int insertCount = finalRows.Count;
-                    for (int k = 0; k < insertCount; k++)
+                    if (!dryRun)
                     {
-                        ws.Rows[avgRow].Insert();
+                        for (int k = 0; k < insertCount; k++)
+                        {
+                            ws.Rows[avgRow].Insert();
+                        }
                     }
 
                     int newLastDataRow = oldLastDataRow + insertCount;
                     int newAvgRow = avgRow + insertCount;
+                    string dateFormat = dryRun ? "" : Convert.ToString(ws.Cells[oldLastDataRow, 1].NumberFormat);
 
-                    // 复制样式并写入数据
-                    string dateFormat = Convert.ToString(ws.Cells[oldLastDataRow, 1].NumberFormat);
                     for (int idx = 0; idx < insertCount; idx++)
                     {
                         int targetRow = oldLastDataRow + 1 + idx;
                         var rec = finalRows[idx].Item1;
                         double val = finalRows[idx].Item2;
 
-                        ws.Range[ws.Cells[oldLastDataRow, 1], ws.Cells[oldLastDataRow, 8]].Copy();
-                        ws.Range[ws.Cells[targetRow, 1], ws.Cells[targetRow, 8]].PasteSpecial(-4122); // xlPasteFormats
-
-                        ws.Cells[targetRow, 1].Value2 = rec.SampleDate.ToOADate();
-                        if (!string.IsNullOrEmpty(dateFormat)) ws.Cells[targetRow, 1].NumberFormat = dateFormat;
-
-                        ws.Cells[targetRow, 2].Value2 = val;
-                        ws.Cells[targetRow, 2].NumberFormat = "0.00E+00";
-
-                        ws.Cells[targetRow, 3].Formula = "=$B$" + newAvgRow;
-                        ws.Cells[targetRow, 4].Formula = "=C" + targetRow + "*1.1";
-                        ws.Cells[targetRow, 5].Formula = "=C" + targetRow + "*0.9";
-                        ws.Cells[targetRow, 6].Formula = "=C" + targetRow + "*1.2";
-                        ws.Cells[targetRow, 7].Formula = "=C" + targetRow + "*0.8";
-
-                        if (rec.PowerPercent.HasValue && rec.PowerPercent.Value < 99.0)
+                        if (!dryRun)
                         {
-                            ws.Cells[targetRow, 8].Value2 = Math.Round(rec.PowerPercent.Value, 0) + "%功率";
+                            ws.Range[ws.Cells[oldLastDataRow, 1], ws.Cells[oldLastDataRow, 8]].Copy();
+                            ws.Range[ws.Cells[targetRow, 1], ws.Cells[targetRow, 8]].PasteSpecial(-4122);
+
+                            ws.Cells[targetRow, 1].Value2 = rec.SampleDate.ToOADate();
+                            if (!string.IsNullOrEmpty(dateFormat)) ws.Cells[targetRow, 1].NumberFormat = dateFormat;
+
+                            ws.Cells[targetRow, 2].Value2 = val;
+                            ws.Cells[targetRow, 2].NumberFormat = "0.00E+00";
+
+                            ws.Cells[targetRow, 3].Formula = "=$B$" + newAvgRow;
+                            ws.Cells[targetRow, 4].Formula = "=C" + targetRow + "*1.1";
+                            ws.Cells[targetRow, 5].Formula = "=C" + targetRow + "*0.9";
+                            ws.Cells[targetRow, 6].Formula = "=C" + targetRow + "*1.2";
+                            ws.Cells[targetRow, 7].Formula = "=C" + targetRow + "*0.8";
+
+                            if (rec.PowerPercent.HasValue && rec.PowerPercent.Value < 99.0)
+                                ws.Cells[targetRow, 8].Value2 = Math.Round(rec.PowerPercent.Value, 0) + "%功率";
+                            else
+                                ws.Cells[targetRow, 8].Value2 = "";
                         }
-                        else
-                        {
-                            ws.Cells[targetRow, 8].Value2 = "";
-                        }
+
+                        string powerNote = (rec.PowerPercent.HasValue && rec.PowerPercent.Value < 99.0)
+                            ? ("功率=" + Math.Round(rec.PowerPercent.Value, 0) + "%")
+                            : "满功率(100%)";
+                        RecordPreview(previewItems, targetKey, targetName, sheetName, targetRow, 2, "SUM(I-131~135)",
+                            PreviewAction.Add, "", val.ToString("0.00E+00"), val,
+                            rec.SampleDate, unit, powerNote, null, val);
 
                         summary.AddedCount++;
-                        _log(string.Format("  [{0}] 新增行 R{1}: {2:yyyy-MM-dd} | SUM={3:0.00E+00} | 功率={4}",
-                            sheetName, targetRow, rec.SampleDate, val, rec.PowerRaw));
+                        _log(string.Format("  [{0}] {1}行 R{2}: {3:yyyy-MM-dd} | SUM={4:0.00E+00} | 功率={5}",
+                            sheetName, dryRun ? "预计新增" : "新增", targetRow, rec.SampleDate, val, rec.PowerRaw));
                     }
 
-                    // 更新平均值公式与已有行 C 列引用
-                    ws.Cells[newAvgRow, 2].Formula = string.Format("=AVERAGE(B2:B{0})", newLastDataRow);
-                    for (int r = 2; r <= oldLastDataRow; r++)
+                    if (!dryRun)
                     {
-                        ws.Cells[r, 3].Formula = "=$B$" + newAvgRow;
-                    }
+                        ws.Cells[newAvgRow, 2].Formula = string.Format("=AVERAGE(B2:B{0})", newLastDataRow);
+                        for (int r = 2; r <= oldLastDataRow; r++)
+                        {
+                            ws.Cells[r, 3].Formula = "=$B$" + newAvgRow;
+                        }
 
-                    if (config.UpdateChartRanges)
-                    {
-                        ExcelHelper.ExtendChartSeriesEndRow(ws, oldLastDataRow, newLastDataRow, _log);
+                        if (config.UpdateChartRanges)
+                        {
+                            ExcelHelper.ExtendChartSeriesEndRow(ws, oldLastDataRow, newLastDataRow, _log);
+                        }
                     }
                 }
 
-                excel.CutCopyMode = false;
-                wb.Save();
+                if (!dryRun)
+                {
+                    excel.CutCopyMode = false;
+                    wb.Save();
+                }
                 summary.Success = true;
                 summary.Message = string.Format("新增 {0} 条，跳过 {1} 条", summary.AddedCount, summary.SkippedCount);
             }
@@ -647,11 +1127,14 @@ namespace NPPChemDataImporter
 
         #region 3. 目标附件2：1、2号机一回路放化趋势跟踪.xls
 
-        private TargetImportSummary ProcessRadiochem(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords)
+        private TargetImportSummary ProcessRadiochem(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords,
+            bool dryRun, List<PreviewItem> previewItems)
         {
-            var summary = new TargetImportSummary { TargetName = "1、2号机一回路放化趋势跟踪" };
+            const int targetKey = 2;
+            const string targetName = "1、2号机一回路放化趋势跟踪";
+            var summary = new TargetImportSummary { TargetKey = targetKey, TargetName = targetName };
             _log("--------------------------------------------------");
-            _log("正在处理目标2：" + Path.GetFileName(config.TargetRadiochemPath));
+            _log((dryRun ? "正在预览目标2：" : "正在处理目标2：") + Path.GetFileName(config.TargetRadiochemPath));
 
             if (!File.Exists(config.TargetRadiochemPath))
             {
@@ -661,14 +1144,15 @@ namespace NPPChemDataImporter
                 return summary;
             }
 
-            string workPath = ExcelHelper.PrepareWorkingCopy(
-                config.TargetRadiochemPath, config.OverwriteOriginal, config.OutputDirectory, _log);
+            string workPath = dryRun
+                ? config.TargetRadiochemPath
+                : ExcelHelper.PrepareWorkingCopy(config.TargetRadiochemPath, config.OverwriteOriginal, config.OutputDirectory, _log);
             summary.OutputPath = workPath;
 
             dynamic wb = null;
             try
             {
-                wb = excel.Workbooks.Open(workPath, 0, false);
+                wb = excel.Workbooks.Open(workPath, 0, dryRun);
 
                 for (int unit = 1; unit <= 2; unit++)
                 {
@@ -684,7 +1168,6 @@ namespace NPPChemDataImporter
                     int dataStartRow = 2;
                     if (ExcelHelper.SafeTrim(ws.Cells[2, 1].Value2) == "单位") dataStartRow = 3;
 
-                    // 查找已有最后有效数据行，并构建去重键集合
                     int lastDataRow = dataStartRow - 1;
                     DateTime maxExistingDate = DateTime.MinValue;
                     var existingKeys = new HashSet<string>();
@@ -705,7 +1188,6 @@ namespace NPPChemDataImporter
                         }
                     }
 
-                    // 筛选该机组有放化核素数据的记录，且日期 >= maxExistingDate（支持补录同日后续保留样）
                     var candidates = jaaRecords
                         .Where(x => x.Unit == unit && x.Nuclides.Count > 0)
                         .Where(x => x.SampleDate >= maxExistingDate)
@@ -724,62 +1206,84 @@ namespace NPPChemDataImporter
                         if (existingKeys.Contains(key))
                         {
                             summary.SkippedCount++;
+                            RecordPreview(previewItems, targetKey, targetName, sheetName, 0, 3, "取样点",
+                                PreviewAction.Skip, rec.DeviceName, rec.DeviceName, null,
+                                rec.SampleDate, unit, "同日期/时间/取样点已存在(" + rec.SampleTimeStr + ")", null, null);
                             continue;
                         }
                         existingKeys.Add(key);
                         writeRow++;
 
-                        // 复制上一行格式
-                        if (lastDataRow >= dataStartRow)
+                        if (!dryRun)
                         {
-                            ws.Range[ws.Cells[lastDataRow, 1], ws.Cells[lastDataRow, 39]].Copy();
-                            ws.Range[ws.Cells[writeRow, 1], ws.Cells[writeRow, 39]].PasteSpecial(-4122);
+                            if (lastDataRow >= dataStartRow)
+                            {
+                                ws.Range[ws.Cells[lastDataRow, 1], ws.Cells[lastDataRow, 39]].Copy();
+                                ws.Range[ws.Cells[writeRow, 1], ws.Cells[writeRow, 39]].PasteSpecial(-4122);
+                            }
+
+                            ws.Cells[writeRow, 1].Value2 = rec.SampleDate.ToString("yyyy-MM-dd");
+                            ws.Cells[writeRow, 2].Value2 = rec.SampleTimeStr;
+                            ws.Cells[writeRow, 3].Value2 = rec.DeviceName;
+                            ws.Cells[writeRow, 4].Value2 = rec.UnitMode;
+                            if (rec.PowerPercent.HasValue)
+                            {
+                                ws.Cells[writeRow, 5].Value2 = rec.PowerPercent.Value / 100.0;
+                                ws.Cells[writeRow, 5].NumberFormat = "0%";
+                            }
+                            else
+                            {
+                                ws.Cells[writeRow, 5].Value2 = rec.PowerRaw;
+                            }
                         }
 
-                        ws.Cells[writeRow, 1].Value2 = rec.SampleDate.ToString("yyyy-MM-dd");
-                        ws.Cells[writeRow, 2].Value2 = rec.SampleTimeStr;
-                        ws.Cells[writeRow, 3].Value2 = rec.DeviceName;
-                        ws.Cells[writeRow, 4].Value2 = rec.UnitMode;
-                        if (rec.PowerPercent.HasValue)
-                        {
-                            ws.Cells[writeRow, 5].Value2 = rec.PowerPercent.Value / 100.0;
-                            ws.Cells[writeRow, 5].NumberFormat = "0%";
-                        }
-                        else
-                        {
-                            ws.Cells[writeRow, 5].Value2 = rec.PowerRaw;
-                        }
-
-                        foreach (var kv in rec.Nuclides)
+                        foreach (var kv in rec.Nuclides.OrderBy(k => k.Key))
                         {
                             int targetCol = kv.Key;
                             string rawVal = kv.Value;
+                            string colName = NuclideColumnNames.ContainsKey(targetCol) ? NuclideColumnNames[targetCol] : ("核素C" + targetCol);
+                            object expectedRaw;
+                            string displayVal;
+
                             if (rawVal.StartsWith("<") || rawVal.StartsWith("＜"))
                             {
-                                ws.Cells[writeRow, targetCol].Value2 = rawVal;
+                                if (!dryRun) ws.Cells[writeRow, targetCol].Value2 = rawVal;
+                                expectedRaw = rawVal;
+                                displayVal = rawVal;
                             }
                             else
                             {
                                 double numVal;
                                 if (ExcelHelper.TryParseNumeric(rawVal, false, out numVal))
                                 {
-                                    ws.Cells[writeRow, targetCol].Value2 = numVal;
-                                    ws.Cells[writeRow, targetCol].NumberFormat = "0.00E+00";
+                                    if (!dryRun)
+                                    {
+                                        ws.Cells[writeRow, targetCol].Value2 = numVal;
+                                        ws.Cells[writeRow, targetCol].NumberFormat = "0.00E+00";
+                                    }
+                                    expectedRaw = numVal;
+                                    displayVal = numVal.ToString("0.00E+00");
                                 }
                                 else
                                 {
-                                    ws.Cells[writeRow, targetCol].Value2 = rawVal;
+                                    if (!dryRun) ws.Cells[writeRow, targetCol].Value2 = rawVal;
+                                    expectedRaw = rawVal;
+                                    displayVal = rawVal;
                                 }
                             }
+
+                            RecordPreview(previewItems, targetKey, targetName, sheetName, writeRow, targetCol, colName,
+                                PreviewAction.Add, "", displayVal, expectedRaw,
+                                rec.SampleDate, unit, rec.SampleTimeStr + " | " + rec.DeviceName, null, null);
                         }
 
                         addedForUnit++;
                         summary.AddedCount++;
-                        _log(string.Format("  [{0}] 新增行 R{1}: {2:yyyy-MM-dd} {3} | {4} | 核素项={5}",
-                            sheetName.Trim(), writeRow, rec.SampleDate, rec.SampleTimeStr, rec.DeviceName, rec.Nuclides.Count));
+                        _log(string.Format("  [{0}] {1}行 R{2}: {3:yyyy-MM-dd} {4} | {5} | 核素项={6}",
+                            sheetName.Trim(), dryRun ? "预计新增" : "新增", writeRow, rec.SampleDate, rec.SampleTimeStr, rec.DeviceName, rec.Nuclides.Count));
                     }
 
-                    if (addedForUnit > 0 && config.UpdateChartRanges)
+                    if (!dryRun && addedForUnit > 0 && config.UpdateChartRanges)
                     {
                         ExcelHelper.ExtendChartSeriesEndRow(ws, lastDataRow, writeRow, _log);
                     }
@@ -789,8 +1293,11 @@ namespace NPPChemDataImporter
                     }
                 }
 
-                excel.CutCopyMode = false;
-                wb.Save();
+                if (!dryRun)
+                {
+                    excel.CutCopyMode = false;
+                    wb.Save();
+                }
                 summary.Success = true;
                 summary.Message = string.Format("新增 {0} 条，跳过 {1} 条", summary.AddedCount, summary.SkippedCount);
             }
@@ -817,11 +1324,14 @@ namespace NPPChemDataImporter
 
         #region 4. 目标附件3：2026年一期排污水阳电导率和氯离子跟踪.xlsx
 
-        private TargetImportSummary ProcessBlowdown(dynamic excel, ImportConfig config, List<LcqRecord> lcqRecords)
+        private TargetImportSummary ProcessBlowdown(dynamic excel, ImportConfig config, List<LcqRecord> lcqRecords,
+            bool dryRun, List<PreviewItem> previewItems)
         {
-            var summary = new TargetImportSummary { TargetName = "排污水阳电导率和氯离子跟踪" };
+            const int targetKey = 3;
+            const string targetName = "排污水阳电导率和氯离子跟踪";
+            var summary = new TargetImportSummary { TargetKey = targetKey, TargetName = targetName };
             _log("--------------------------------------------------");
-            _log("正在处理目标3：" + Path.GetFileName(config.TargetBlowdownPath));
+            _log((dryRun ? "正在预览目标3：" : "正在处理目标3：") + Path.GetFileName(config.TargetBlowdownPath));
 
             if (!File.Exists(config.TargetBlowdownPath))
             {
@@ -838,16 +1348,16 @@ namespace NPPChemDataImporter
                 return summary;
             }
 
-            string workPath = ExcelHelper.PrepareWorkingCopy(
-                config.TargetBlowdownPath, config.OverwriteOriginal, config.OutputDirectory, _log);
+            string workPath = dryRun
+                ? config.TargetBlowdownPath
+                : ExcelHelper.PrepareWorkingCopy(config.TargetBlowdownPath, config.OverwriteOriginal, config.OutputDirectory, _log);
             summary.OutputPath = workPath;
 
             dynamic wb = null;
             try
             {
-                wb = excel.Workbooks.Open(workPath, 0, false);
+                wb = excel.Workbooks.Open(workPath, 0, dryRun);
 
-                // 若目标文件名包含年份（如 2026年 / 2027年），自动按年份过滤防止跨年混入
                 int? fileYear = ExcelHelper.ExtractYearFromFileName(config.TargetBlowdownPath);
                 var scopedLcq = lcqRecords;
                 if (fileYear.HasValue)
@@ -861,7 +1371,6 @@ namespace NPPChemDataImporter
                     }
                 }
 
-                // 按 (机组, 月份) 分组处理
                 var monthGroups = scopedLcq.GroupBy(x => new { x.Unit, x.SampleDate.Month })
                                            .OrderBy(g => g.Key.Unit).ThenBy(g => g.Key.Month);
 
@@ -874,8 +1383,8 @@ namespace NPPChemDataImporter
                         _log("  [警告] 未找到工作表: " + expectedSheet);
                         continue;
                     }
+                    string actualSheetName = Convert.ToString(ws.Name);
 
-                    // 建立 日(Day) -> 行号 映射（优先从 C12 解析，兜底 2 + Day）
                     var dayRowMap = new Dictionary<int, int>();
                     for (int r = 3; r <= 33; r++)
                     {
@@ -894,6 +1403,7 @@ namespace NPPChemDataImporter
                     {
                         int day = dayGrp.Key;
                         int row = dayRowMap.ContainsKey(day) ? dayRowMap[day] : (2 + day);
+                        DateTime dayDate = dayGrp.First().SampleDate;
                         bool anyWrittenThisDay = false;
 
                         for (int ch = 1; ch <= 4; ch++)
@@ -901,10 +1411,10 @@ namespace NPPChemDataImporter
                             var chRecs = dayGrp.Where(x => x.ChannelIndex == ch).OrderBy(x => x.SampleTime).ToList();
                             if (chRecs.Count == 0) continue;
 
-                            int colCond = (ch - 1) * 3 + 1; // 1, 4, 7, 10
-                            int colCl = colCond + 1;        // 2, 5, 8, 11
+                            int colCond = (ch - 1) * 3 + 1;
+                            int colCl = colCond + 1;
+                            string jeaName = string.Format("{0}JEA{1}0", mg.Key.Unit, ch);
 
-                            // 合并在线表与手工表 λH+
                             double condVal = 0;
                             bool hasCond = false;
                             foreach (var r in chRecs)
@@ -925,7 +1435,6 @@ namespace NPPChemDataImporter
                                 }
                             }
 
-                            // 提取 Cl-（去掉 '<' 号写入数值）
                             double clVal = 0;
                             bool hasCl = false;
                             foreach (var r in chRecs)
@@ -936,16 +1445,22 @@ namespace NPPChemDataImporter
                                 }
                             }
 
-                            // 仅在原单元格为空时写入（增量填充，不覆盖已有历史数据）
                             if (hasCond && ExcelHelper.IsEmptyOrPlaceholder(ExcelHelper.SafeTrim(ws.Cells[row, colCond].Value2)))
                             {
-                                ws.Cells[row, colCond].Value2 = Math.Round(condVal, 2);
+                                double roundedCond = Math.Round(condVal, 2);
+                                if (!dryRun) ws.Cells[row, colCond].Value2 = roundedCond;
                                 anyWrittenThisDay = true;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, row, colCond, jeaName + " λH+",
+                                    PreviewAction.Add, "", roundedCond.ToString("0.00"), roundedCond,
+                                    dayDate, mg.Key.Unit, "空白填充", "BlowdownCond", roundedCond);
                             }
                             if (hasCl && ExcelHelper.IsEmptyOrPlaceholder(ExcelHelper.SafeTrim(ws.Cells[row, colCl].Value2)))
                             {
-                                ws.Cells[row, colCl].Value2 = clVal;
+                                if (!dryRun) ws.Cells[row, colCl].Value2 = clVal;
                                 anyWrittenThisDay = true;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, row, colCl, jeaName + " Cl-",
+                                    PreviewAction.Add, "", clVal.ToString(CultureInfo.InvariantCulture), clVal,
+                                    dayDate, mg.Key.Unit, "空白填充", "Cl", clVal);
                             }
                         }
 
@@ -957,16 +1472,19 @@ namespace NPPChemDataImporter
                         else
                         {
                             summary.SkippedCount++;
+                            RecordPreview(previewItems, targetKey, targetName, actualSheetName, row, 1, "JEA10~40 整日",
+                                PreviewAction.Skip, "(已有数据)", "", null,
+                                dayDate, mg.Key.Unit, "当日4通道已有数据", null, null);
                         }
                     }
 
                     if (sheetUpdatedDays > 0)
                     {
-                        _log(string.Format("  [{0}] 新增/填充 {1} 天排污水数据。", expectedSheet, sheetUpdatedDays));
+                        _log(string.Format("  [{0}] {1} {2} 天排污水数据。", expectedSheet, dryRun ? "预计填充" : "新增/填充", sheetUpdatedDays));
                     }
                 }
 
-                wb.Save();
+                if (!dryRun) wb.Save();
                 summary.Success = true;
                 summary.Message = string.Format("填充 {0} 天，跳过已有 {1} 天", summary.AddedCount, summary.SkippedCount);
             }
@@ -987,11 +1505,14 @@ namespace NPPChemDataImporter
 
         #region 5. 目标附件4：2026年一期一回路控制指标及重要指标跟踪_.xlsx
 
-        private TargetImportSummary ProcessPrimaryChem(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords)
+        private TargetImportSummary ProcessPrimaryChem(dynamic excel, ImportConfig config, List<JaaRecord> jaaRecords,
+            bool dryRun, List<PreviewItem> previewItems)
         {
-            var summary = new TargetImportSummary { TargetName = "一回路控制指标及重要指标跟踪" };
+            const int targetKey = 4;
+            const string targetName = "一回路控制指标及重要指标跟踪";
+            var summary = new TargetImportSummary { TargetKey = targetKey, TargetName = targetName };
             _log("--------------------------------------------------");
-            _log("正在处理目标4：" + Path.GetFileName(config.TargetPrimaryChemPath));
+            _log((dryRun ? "正在预览目标4：" : "正在处理目标4：") + Path.GetFileName(config.TargetPrimaryChemPath));
 
             if (!File.Exists(config.TargetPrimaryChemPath))
             {
@@ -1008,18 +1529,18 @@ namespace NPPChemDataImporter
                 return summary;
             }
 
-            string workPath = ExcelHelper.PrepareWorkingCopy(
-                config.TargetPrimaryChemPath, config.OverwriteOriginal, config.OutputDirectory, _log);
+            string workPath = dryRun
+                ? config.TargetPrimaryChemPath
+                : ExcelHelper.PrepareWorkingCopy(config.TargetPrimaryChemPath, config.OverwriteOriginal, config.OutputDirectory, _log);
             summary.OutputPath = workPath;
 
             dynamic wb = null;
             try
             {
-                wb = excel.Workbooks.Open(workPath, 0, false);
+                wb = excel.Workbooks.Open(workPath, 0, dryRun);
 
                 var allNormalRecs = jaaRecords.Where(x => !x.IsRetainSample).ToList();
 
-                // 若目标文件名包含年份（如 2026年 / 2027年），自动按年份过滤防止跨年混入
                 int? fileYear = ExcelHelper.ExtractYearFromFileName(config.TargetPrimaryChemPath);
                 var normalRecs = allNormalRecs;
                 if (fileYear.HasValue)
@@ -1053,6 +1574,7 @@ namespace NPPChemDataImporter
                         _log("  [警告] 未找到工作表: " + expectedSheet);
                         continue;
                     }
+                    string actualSheetName = Convert.ToString(ws.Name);
 
                     int leftAdded = 0, rightAdded = 0, rightUpdated = 0;
 
@@ -1060,9 +1582,8 @@ namespace NPPChemDataImporter
                     foreach (var dayGrp in mg.GroupBy(x => x.SampleDate.Day).OrderBy(g => g.Key))
                     {
                         int day = dayGrp.Key;
-                        int row = 2 + day; // R3 = 1日 .. R33 = 31日
+                        int row = 2 + day;
 
-                        // 优先选同时有总碱金属或阴离子的定时计划行
                         var dailyRec = dayGrp
                             .Where(x => !ExcelHelper.IsEmptyOrPlaceholder(x.TotalAlkali)
                                      || !ExcelHelper.IsEmptyOrPlaceholder(x.Cl)
@@ -1075,19 +1596,18 @@ namespace NPPChemDataImporter
                         if (dailyRec == null) continue;
 
                         bool anyWritten = false;
-                        anyWritten |= WriteNumericIfEmpty(ws, row, 2, dailyRec.Cl, true);
-                        anyWritten |= WriteNumericIfEmpty(ws, row, 3, dailyRec.F, true);
-                        anyWritten |= WriteNumericIfEmpty(ws, row, 4, dailyRec.SO4, true);
-                        anyWritten |= WriteNumericIfEmpty(ws, row, 5, dailyRec.TotalAlkali, false);
+                        anyWritten |= WriteNumericIfEmptyWithPreview(ws, row, 2, dailyRec.Cl, true, dryRun, previewItems, targetKey, targetName, actualSheetName, "Cl-", "Cl", dailyRec.SampleDate, mg.Key.Unit);
+                        anyWritten |= WriteNumericIfEmptyWithPreview(ws, row, 3, dailyRec.F, true, dryRun, previewItems, targetKey, targetName, actualSheetName, "F-", "F", dailyRec.SampleDate, mg.Key.Unit);
+                        anyWritten |= WriteNumericIfEmptyWithPreview(ws, row, 4, dailyRec.SO4, true, dryRun, previewItems, targetKey, targetName, actualSheetName, "SO42-", "SO4", dailyRec.SampleDate, mg.Key.Unit);
+                        anyWritten |= WriteNumericIfEmptyWithPreview(ws, row, 5, dailyRec.TotalAlkali, false, dryRun, previewItems, targetKey, targetName, actualSheetName, "总碱金属", "TotalAlkali", dailyRec.SampleDate, mg.Key.Unit);
 
-                        // H3BO3 优先手工 C24，若空则兜底同日手工单
                         string h3bo3 = dailyRec.H3BO3Manual;
                         if (ExcelHelper.IsEmptyOrPlaceholder(h3bo3))
                         {
                             var alt = dayGrp.FirstOrDefault(x => !ExcelHelper.IsEmptyOrPlaceholder(x.H3BO3Manual));
                             if (alt != null) h3bo3 = alt.H3BO3Manual;
                         }
-                        anyWritten |= WriteNumericIfEmpty(ws, row, 6, h3bo3, false);
+                        anyWritten |= WriteNumericIfEmptyWithPreview(ws, row, 6, h3bo3, false, dryRun, previewItems, targetKey, targetName, actualSheetName, "H3BO3", "H3BO3", dailyRec.SampleDate, mg.Key.Unit);
 
                         if (anyWritten)
                         {
@@ -1097,10 +1617,13 @@ namespace NPPChemDataImporter
                         else
                         {
                             summary.SkippedCount++;
+                            RecordPreview(previewItems, targetKey, targetName, actualSheetName, row, 2, "常规指标(Cl/F/SO4/碱/硼)",
+                                PreviewAction.Skip, "(已有数据)", "", null,
+                                dailyRec.SampleDate, mg.Key.Unit, "当日左侧常规指标已有数据", null, null);
                         }
                     }
 
-                    // --- B. 右侧区（默认 H~J 列，自动按表头动态定位：取样日期, H2(在线表), NH3） ---
+                    // --- B. 右侧区（自动按表头动态定位：取样日期, H2(在线表), NH3） ---
                     int colRightDate = 8, colRightH2 = 9, colRightNh3 = 10, rightDataStartRow = 3;
                     DetectPrimaryRightColumns(ws, out colRightDate, out colRightH2, out colRightNh3, out rightDataStartRow);
 
@@ -1127,12 +1650,10 @@ namespace NPPChemDataImporter
 
                         if (!hasDate)
                         {
-                            // 若日期缺失但已有数值，避免后续写入覆盖
                             if (hasH2Cell || hasNh3Cell) lastRightRow = Math.Max(lastRightRow, r);
                             continue;
                         }
 
-                        // 若日期属于当年当月（或跨年误填但月份一致），标准化年份以便匹配
                         if (dt.Month == mg.Key.Month && dt.Year != targetYear && targetYear > 2000)
                         {
                             int safeDay = Math.Min(dt.Day, DateTime.DaysInMonth(targetYear, dt.Month));
@@ -1141,7 +1662,6 @@ namespace NPPChemDataImporter
 
                         if (!hasH2Cell && !hasNh3Cell)
                         {
-                            // 记录所有带日期但尚未填数据的空槽行（支持预填多天/整月日期的模板）
                             if (dt.Month == mg.Key.Month)
                             {
                                 if (!emptyRowsByDate.ContainsKey(dt)) emptyRowsByDate[dt] = new Queue<int>();
@@ -1171,7 +1691,6 @@ namespace NPPChemDataImporter
                         existingCountByDate[dt]++;
                     }
 
-                    // 筛选有 NH3 或有 H2(在线表) 的常规记录（不再丢弃仅含 H2(在线表) 的班次）
                     var rightCandidates = mg
                         .Where(x => !ExcelHelper.IsEmptyOrPlaceholder(x.NH3) || !ExcelHelper.IsEmptyOrPlaceholder(x.H2Online))
                         .OrderBy(x => x.SampleDateTime)
@@ -1191,13 +1710,9 @@ namespace NPPChemDataImporter
 
                         double h2Val = 0;
                         bool hasH2 = ExcelHelper.TryParseNumeric(rec.H2Online, true, out h2Val);
+                        if (!hasH2) hasH2 = ExcelHelper.TryParseNumeric(rec.H2Manual, true, out h2Val);
                         if (!hasH2)
                         {
-                            hasH2 = ExcelHelper.TryParseNumeric(rec.H2Manual, true, out h2Val);
-                        }
-                        if (!hasH2)
-                        {
-                            // 在同机组 90 分钟内查找手工 H2 临时任务
                             var nearManual = manualH2Pool
                                 .Where(m => Math.Abs((m.SampleDateTime - rec.SampleDateTime).TotalMinutes) <= 90)
                                 .OrderBy(m => Math.Abs((m.SampleDateTime - rec.SampleDateTime).TotalMinutes))
@@ -1213,7 +1728,7 @@ namespace NPPChemDataImporter
                         double rH2 = hasH2 ? Math.Round(h2Val, 3) : -1;
                         double rNh3 = hasNh3 ? Math.Round(nh3Val, 3) : -1;
 
-                        // 1) 精确匹配已有记录（日期差 <= 1 天以兼容 00:00 跨零点夜班归属前一天）
+                        // 1) 精确匹配已有记录
                         var exactDup = existingEntries.FirstOrDefault(e =>
                             Math.Abs((e.Date - rec.SampleDate).TotalDays) <= 1.0 &&
                             (!hasNh3 || (e.HasNh3 && Math.Abs(e.Nh3 - rNh3) < 0.005)) &&
@@ -1222,27 +1737,40 @@ namespace NPPChemDataImporter
 
                         if (exactDup != null)
                         {
-                            // 若目标行只缺其中一列，就地补全！
                             bool patched = false;
                             if (hasH2 && !exactDup.HasH2)
                             {
-                                ws.Cells[exactDup.Row, colRightH2].Value2 = h2Val;
+                                if (!dryRun) ws.Cells[exactDup.Row, colRightH2].Value2 = h2Val;
                                 exactDup.HasH2 = true; exactDup.H2 = rH2;
                                 patched = true;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, exactDup.Row, colRightH2, "H2(在线表)",
+                                    PreviewAction.Fill, "", h2Val.ToString(CultureInfo.InvariantCulture), h2Val,
+                                    rec.SampleDate, mg.Key.Unit, "补全已有行缺失H2", "H2", h2Val);
                             }
                             if (hasNh3 && !exactDup.HasNh3)
                             {
-                                ws.Cells[exactDup.Row, colRightNh3].Value2 = nh3Val;
+                                if (!dryRun) ws.Cells[exactDup.Row, colRightNh3].Value2 = nh3Val;
                                 exactDup.HasNh3 = true; exactDup.Nh3 = rNh3;
                                 patched = true;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, exactDup.Row, colRightNh3, "NH3",
+                                    PreviewAction.Fill, "", nh3Val.ToString(CultureInfo.InvariantCulture), nh3Val,
+                                    rec.SampleDate, mg.Key.Unit, "补全已有行缺失NH3", "NH3", nh3Val);
                             }
                             exactDup.Matched = true;
                             if (patched) { rightUpdated++; summary.UpdatedCount++; }
-                            else { skipDup++; summary.SkippedCount++; }
+                            else
+                            {
+                                skipDup++; summary.SkippedCount++;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, exactDup.Row, colRightH2, "H2/NH3",
+                                    PreviewAction.Skip,
+                                    string.Format("{0}/{1}", exactDup.HasH2 ? exactDup.H2.ToString() : "-", exactDup.HasNh3 ? exactDup.Nh3.ToString() : "-"),
+                                    string.Format("{0}/{1}", hasH2 ? h2Val.ToString() : "-", hasNh3 ? nh3Val.ToString() : "-"),
+                                    null, rec.SampleDate, mg.Key.Unit, "与已有记录重复", null, null);
+                            }
                             continue;
                         }
 
-                        // 2) 检查同日（或跨零点前一日）是否存在“一列相同、另一列缺失”的可补全行
+                        // 2) 同日“一列相同、另一列缺失”可补全行
                         var partialMatch = existingEntries.FirstOrDefault(e =>
                             Math.Abs((e.Date - rec.SampleDate).TotalDays) <= 1.0 &&
                             ((hasNh3 && e.HasNh3 && Math.Abs(e.Nh3 - rNh3) < 0.005 && !e.HasH2 && hasH2) ||
@@ -1252,20 +1780,26 @@ namespace NPPChemDataImporter
                         {
                             if (hasH2 && !partialMatch.HasH2)
                             {
-                                ws.Cells[partialMatch.Row, colRightH2].Value2 = h2Val;
+                                if (!dryRun) ws.Cells[partialMatch.Row, colRightH2].Value2 = h2Val;
                                 partialMatch.HasH2 = true; partialMatch.H2 = rH2;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, partialMatch.Row, colRightH2, "H2(在线表)",
+                                    PreviewAction.Fill, "", h2Val.ToString(CultureInfo.InvariantCulture), h2Val,
+                                    rec.SampleDate, mg.Key.Unit, "按同班NH3匹配补全H2", "H2", h2Val);
                             }
                             if (hasNh3 && !partialMatch.HasNh3)
                             {
-                                ws.Cells[partialMatch.Row, colRightNh3].Value2 = nh3Val;
+                                if (!dryRun) ws.Cells[partialMatch.Row, colRightNh3].Value2 = nh3Val;
                                 partialMatch.HasNh3 = true; partialMatch.Nh3 = rNh3;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, partialMatch.Row, colRightNh3, "NH3",
+                                    PreviewAction.Fill, "", nh3Val.ToString(CultureInfo.InvariantCulture), nh3Val,
+                                    rec.SampleDate, mg.Key.Unit, "按同班H2匹配补全NH3", "NH3", nh3Val);
                             }
                             partialMatch.Matched = true;
                             rightUpdated++; summary.UpdatedCount++;
                             continue;
                         }
 
-                        // 3) 检查同日是否存在“另一列相同、但其中一列数值不同”的行（如手工抄错 8.99 vs 7.99）
+                        // 3) 同日冲突行（如手工抄错）
                         int sameDayCount = existingCountByDate.ContainsKey(rec.SampleDate) ? existingCountByDate[rec.SampleDate] : 0;
                         if (sameDayCount > 0)
                         {
@@ -1279,34 +1813,54 @@ namespace NPPChemDataImporter
                                 conflictRow.Matched = true;
                                 if (config.OverwriteExistingPrimaryRightValues)
                                 {
-                                    if (hasH2) { ws.Cells[conflictRow.Row, colRightH2].Value2 = h2Val; conflictRow.H2 = rH2; }
-                                    if (hasNh3) { ws.Cells[conflictRow.Row, colRightNh3].Value2 = nh3Val; conflictRow.Nh3 = rNh3; }
+                                    if (hasH2 && Math.Abs(conflictRow.H2 - rH2) >= 0.005)
+                                    {
+                                        string oldH2Str = conflictRow.H2.ToString(CultureInfo.InvariantCulture);
+                                        if (!dryRun) ws.Cells[conflictRow.Row, colRightH2].Value2 = h2Val;
+                                        conflictRow.H2 = rH2;
+                                        RecordPreview(previewItems, targetKey, targetName, actualSheetName, conflictRow.Row, colRightH2, "H2(在线表)",
+                                            PreviewAction.Overwrite, oldH2Str, h2Val.ToString(CultureInfo.InvariantCulture), h2Val,
+                                            rec.SampleDate, mg.Key.Unit, "覆盖更新差异值", "H2", h2Val);
+                                    }
+                                    if (hasNh3 && Math.Abs(conflictRow.Nh3 - rNh3) >= 0.005)
+                                    {
+                                        string oldNh3Str = conflictRow.Nh3.ToString(CultureInfo.InvariantCulture);
+                                        if (!dryRun) ws.Cells[conflictRow.Row, colRightNh3].Value2 = nh3Val;
+                                        conflictRow.Nh3 = rNh3;
+                                        RecordPreview(previewItems, targetKey, targetName, actualSheetName, conflictRow.Row, colRightNh3, "NH3",
+                                            PreviewAction.Overwrite, oldNh3Str, nh3Val.ToString(CultureInfo.InvariantCulture), nh3Val,
+                                            rec.SampleDate, mg.Key.Unit, "覆盖更新差异值", "NH3", nh3Val);
+                                    }
                                     rightUpdated++; summary.UpdatedCount++;
-                                    _log(string.Format("  [{0}] 覆盖更新 R{1} ({2:yyyy.MM.dd}): H2={3}, NH3={4}",
-                                        expectedSheet, conflictRow.Row, rec.SampleDate, hasH2 ? h2Val.ToString() : "-", hasNh3 ? nh3Val.ToString() : "-"));
+                                    _log(string.Format("  [{0}] {1} R{2} ({3:yyyy.MM.dd}): H2={4}, NH3={5}",
+                                        expectedSheet, dryRun ? "预计覆盖更新" : "覆盖更新", conflictRow.Row, rec.SampleDate,
+                                        hasH2 ? h2Val.ToString() : "-", hasNh3 ? nh3Val.ToString() : "-"));
                                 }
                                 else
                                 {
                                     skipDup++; summary.SkippedCount++;
+                                    RecordPreview(previewItems, targetKey, targetName, actualSheetName, conflictRow.Row, colRightNh3, "H2/NH3",
+                                        PreviewAction.Skip,
+                                        string.Format("{0}/{1}", conflictRow.H2, conflictRow.Nh3),
+                                        string.Format("{0}/{1}", hasH2 ? h2Val.ToString() : "-", hasNh3 ? nh3Val.ToString() : "-"),
+                                        null, rec.SampleDate, mg.Key.Unit, "未开启覆盖更新（已有差异值）", null, null);
                                 }
                                 continue;
                             }
                         }
 
-                        // 4) 若该日期存在预填日期但数值为空的槽位行，优先直接填入（无论是否早于 maxRightDate）
+                        // 4) 历史日期过滤或预填日期空槽
                         bool hasEmptySlot = emptyRowsByDate.ContainsKey(rec.SampleDate) && emptyRowsByDate[rec.SampleDate].Count > 0;
                         if (!hasEmptySlot && maxRightDate != DateTime.MinValue && rec.SampleDate < maxRightDate)
                         {
-                            // 若该日已有记录，说明属于已录完的历史日期，跳过避免重复追加
                             if (sameDayCount > 0)
                             {
                                 skipOld++; summary.SkippedCount++;
+                                RecordPreview(previewItems, targetKey, targetName, actualSheetName, 0, colRightH2, "H2/NH3",
+                                    PreviewAction.Skip, "(已有历史日)",
+                                    string.Format("{0}/{1}", hasH2 ? h2Val.ToString() : "-", hasNh3 ? nh3Val.ToString() : "-"),
+                                    null, rec.SampleDate, mg.Key.Unit, "早于最新日期且当日已有记录", null, null);
                                 continue;
-                            }
-                            // 若该日完全没有记录，且属于已开始录入区间的漏录日（或跨零点 00:00 班次除外），允许补录
-                            if (rec.SampleDate < minRightDate && rec.SampleDate.Day < minRightDate.Day)
-                            {
-                                // 可能是月初停机/大修无数据，但源表有就补录；如果是 00:00 跨零点且后一日无数据则照常补录
                             }
                         }
 
@@ -1322,9 +1876,27 @@ namespace NPPChemDataImporter
                             targetRow = writeRightRow;
                         }
 
-                        ws.Cells[targetRow, colRightDate].Value2 = rec.SampleDate.ToString("yyyy.MM.dd");
-                        if (hasH2) ws.Cells[targetRow, colRightH2].Value2 = h2Val;
-                        if (hasNh3) ws.Cells[targetRow, colRightNh3].Value2 = nh3Val;
+                        string dateText = rec.SampleDate.ToString("yyyy.MM.dd");
+                        if (!dryRun)
+                        {
+                            ws.Cells[targetRow, colRightDate].Value2 = dateText;
+                            if (hasH2) ws.Cells[targetRow, colRightH2].Value2 = h2Val;
+                            if (hasNh3) ws.Cells[targetRow, colRightNh3].Value2 = nh3Val;
+                        }
+
+                        string addReason = hasEmptySlot ? ("复用预填日期空槽(" + rec.SampleTimeStr + ")") : ("新增班次(" + rec.SampleTimeStr + ")");
+                        if (hasH2)
+                        {
+                            RecordPreview(previewItems, targetKey, targetName, actualSheetName, targetRow, colRightH2, "H2(在线表)",
+                                PreviewAction.Add, "", h2Val.ToString(CultureInfo.InvariantCulture), h2Val,
+                                rec.SampleDate, mg.Key.Unit, addReason, "H2", h2Val);
+                        }
+                        if (hasNh3)
+                        {
+                            RecordPreview(previewItems, targetKey, targetName, actualSheetName, targetRow, colRightNh3, "NH3",
+                                PreviewAction.Add, "", nh3Val.ToString(CultureInfo.InvariantCulture), nh3Val,
+                                rec.SampleDate, mg.Key.Unit, addReason, "NH3", nh3Val);
+                        }
 
                         existingEntries.Add(new ExistingRightEntry
                         {
@@ -1342,15 +1914,15 @@ namespace NPPChemDataImporter
                         summary.AddedCount++;
                     }
 
-                    if ((rightAdded > 0 || rightUpdated > 0) && config.UpdateChartRanges && lastRightRow >= rightDataStartRow && writeRightRow > lastRightRow)
+                    if (!dryRun && (rightAdded > 0 || rightUpdated > 0) && config.UpdateChartRanges && lastRightRow >= rightDataStartRow && writeRightRow > lastRightRow)
                     {
                         ExcelHelper.ExtendChartSeriesEndRow(ws, lastRightRow, writeRightRow, _log);
                     }
 
                     if (leftAdded > 0 || rightAdded > 0 || rightUpdated > 0)
                     {
-                        _log(string.Format("  [{0}] 左侧常规指标新增 {1} 天，右侧({2}/{3}/{4}) H2/NH3 新增 {5} 条、补全/更新 {6} 条。",
-                            expectedSheet, leftAdded,
+                        _log(string.Format("  [{0}] 左侧常规指标{1} {2} 天，右侧({3}/{4}/{5}) H2/NH3 {1} {6} 条、补全/更新 {7} 条。",
+                            expectedSheet, dryRun ? "预计新增" : "新增", leftAdded,
                             ExcelHelper.ColumnIndexToLetter(colRightDate),
                             ExcelHelper.ColumnIndexToLetter(colRightH2),
                             ExcelHelper.ColumnIndexToLetter(colRightNh3),
@@ -1368,7 +1940,7 @@ namespace NPPChemDataImporter
                     }
                 }
 
-                wb.Save();
+                if (!dryRun) wb.Save();
                 summary.Success = true;
                 summary.Message = string.Format("新增 {0} 项，更新/补全 {1} 项，跳过 {2} 项",
                     summary.AddedCount, summary.UpdatedCount, summary.SkippedCount);
@@ -1386,12 +1958,17 @@ namespace NPPChemDataImporter
             return summary;
         }
 
-        private static bool WriteNumericIfEmpty(dynamic ws, int row, int col, string rawValue, bool stripLessThan)
+        private static bool WriteNumericIfEmptyWithPreview(dynamic ws, int row, int col, string rawValue, bool stripLessThan,
+            bool dryRun, List<PreviewItem> previewItems, int targetKey, string targetName, string sheetName,
+            string colName, string metricType, DateTime sampleDate, int unit)
         {
             double val;
             if (!ExcelHelper.TryParseNumeric(rawValue, stripLessThan, out val)) return false;
             if (!ExcelHelper.IsEmptyOrPlaceholder(ExcelHelper.SafeTrim(ws.Cells[row, col].Value2))) return false;
-            ws.Cells[row, col].Value2 = val;
+            if (!dryRun) ws.Cells[row, col].Value2 = val;
+            RecordPreview(previewItems, targetKey, targetName, sheetName, row, col, colName,
+                PreviewAction.Add, "", val.ToString(CultureInfo.InvariantCulture), val,
+                sampleDate, unit, "空白填充", metricType, val);
             return true;
         }
 
@@ -1406,9 +1983,6 @@ namespace NPPChemDataImporter
             public bool Matched;
         }
 
-        /// <summary>
-        /// 在工作表前 3 行动态定位右侧“取样日期 | H2(在线表) | NH3”三列位置（默认兜底 8, 9, 10）
-        /// </summary>
         private static void DetectPrimaryRightColumns(dynamic ws, out int colDate, out int colH2, out int colNh3, out int dataStartRow)
         {
             colDate = 8;
@@ -1435,7 +2009,6 @@ namespace NPPChemDataImporter
                 }
                 if (foundH2 > 1)
                 {
-                    // 在 foundH2 左侧寻找“取样日期”或“日期”
                     for (int c = foundH2 - 1; c >= Math.Max(1, foundH2 - 3); c--)
                     {
                         string h = ExcelHelper.NormalizeHeader(ws.Cells[r, c].Value2);
@@ -1448,7 +2021,6 @@ namespace NPPChemDataImporter
                     colH2 = foundH2;
                     colNh3 = foundNh3;
                     dataStartRow = r + 1;
-                    // 若下一行为单位行（含 mg/L）或为空，再下移一行
                     string nextH2 = ExcelHelper.NormalizeHeader(ws.Cells[dataStartRow, colH2].Value2);
                     if (ContainsIgnoreCase(nextH2, "mg/L") || nextH2.Contains("单位"))
                     {

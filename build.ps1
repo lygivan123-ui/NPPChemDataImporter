@@ -13,15 +13,14 @@ if (-not (Test-Path $csc)) {
 }
 
 $outExe = Join-Path $distDir "NPPChemDataImporter.exe"
-$sources = @(
-    (Join-Path $projectRoot "src\Models.cs"),
-    (Join-Path $projectRoot "src\ExcelHelper.cs"),
-    (Join-Path $projectRoot "src\ImportEngine.cs"),
-    (Join-Path $projectRoot "src\MainForm.cs"),
-    (Join-Path $projectRoot "src\Program.cs")
-)
+$srcDir = Join-Path $projectRoot "src"
+$sources = Get-ChildItem -Path $srcDir -Recurse -Filter "*.cs" | Sort-Object FullName | ForEach-Object { $_.FullName }
 
-Write-Host "正在编译 NPPChemDataImporter.exe ..."
+if (-not $sources -or $sources.Count -eq 0) {
+    throw "在 $srcDir 下未找到任何 .cs 源文件"
+}
+
+Write-Host ("正在编译 NPPChemDataImporter.exe（共 {0} 个源文件）..." -f $sources.Count)
 & $csc `
     /nologo `
     /target:winexe `

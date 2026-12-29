@@ -56,7 +56,155 @@ namespace NPPChemDataImporter
             OverwriteOriginal = false;
             PreferFullPowerForTotalIodine = true;
             UpdateChartRanges = true;
+            OverwriteExistingPrimaryRightValues = false;
         }
+    }
+
+    /// <summary>
+    /// 源文件扫描摘要（供步骤1列表展示）
+    /// </summary>
+    public class SourceInfo
+    {
+        public string FilePath { get; set; }
+        public string FileName { get; set; }
+        public string SystemTypes { get; set; }
+        public int JaaCount { get; set; }
+        public int LcqCount { get; set; }
+        public int RecordCount { get; set; }
+        public DateTime? MinDate { get; set; }
+        public DateTime? MaxDate { get; set; }
+        public string Units { get; set; }
+        public string Status { get; set; }
+        public string ErrorMessage { get; set; }
+
+        public string DateRangeText
+        {
+            get
+            {
+                if (!MinDate.HasValue || !MaxDate.HasValue) return "-";
+                return string.Format("{0:yyyy-MM-dd} ~ {1:yyyy-MM-dd}", MinDate.Value, MaxDate.Value);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 目标台账扫描摘要（供步骤2卡片展示）
+    /// </summary>
+    public class TargetInspectInfo
+    {
+        public string FilePath { get; set; }
+        public bool Exists { get; set; }
+        public int? FileYear { get; set; }
+        public string LatestSheets { get; set; }
+        public string ErrorMessage { get; set; }
+    }
+
+    /// <summary>
+    /// 预览操作类型
+    /// </summary>
+    public enum PreviewAction
+    {
+        Add = 0,
+        Fill = 1,
+        Overwrite = 2,
+        Skip = 3
+    }
+
+    /// <summary>
+    /// 数据预览与导入前后对比单项
+    /// </summary>
+    public class PreviewItem
+    {
+        public int TargetKey { get; set; }            // 1=总碘, 2=放化, 3=排污水, 4=一回路控制指标
+        public string Target { get; set; }
+        public string Sheet { get; set; }
+        public int Row { get; set; }
+        public int Column { get; set; }
+        public string ColumnName { get; set; }
+        public PreviewAction Action { get; set; }
+        public string OldValue { get; set; }
+        public string NewValue { get; set; }
+        public object ExpectedRawValue { get; set; }  // double 或 string，供导入后回读精确校验
+        public string ActualValue { get; set; }
+        public string VerifyStatus { get; set; }      // "", "通过", "不一致"
+        public DateTime SampleDate { get; set; }
+        public int Unit { get; set; }
+        public string Reason { get; set; }
+        public bool IsAbnormal { get; set; }
+
+        public string ActionText
+        {
+            get
+            {
+                switch (Action)
+                {
+                    case PreviewAction.Add: return "新增";
+                    case PreviewAction.Fill: return "补全";
+                    case PreviewAction.Overwrite: return "覆盖";
+                    default: return "跳过";
+                }
+            }
+        }
+
+        public string SampleDateText
+        {
+            get
+            {
+                return SampleDate == DateTime.MinValue ? "-" : SampleDate.ToString("yyyy-MM-dd");
+            }
+        }
+
+        public string UnitText
+        {
+            get
+            {
+                return Unit > 0 ? (Unit + "#") : "-";
+            }
+        }
+
+        public int Month
+        {
+            get
+            {
+                return SampleDate == DateTime.MinValue ? 0 : SampleDate.Month;
+            }
+        }
+
+        public string CellAddress
+        {
+            get
+            {
+                if (Row <= 0 || Column <= 0) return "-";
+                return ExcelHelper.ColumnIndexToLetter(Column) + Row.ToString();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 预览结果汇总
+    /// </summary>
+    public class PreviewResult
+    {
+        public List<PreviewItem> Items { get; set; }
+        public List<TargetImportSummary> Summaries { get; set; }
+        public int JaaTotal { get; set; }
+        public int LcqTotal { get; set; }
+
+        public PreviewResult()
+        {
+            Items = new List<PreviewItem>();
+            Summaries = new List<TargetImportSummary>();
+        }
+    }
+
+    /// <summary>
+    /// 写入后逐格回读校验统计
+    /// </summary>
+    public class VerifySummary
+    {
+        public int TotalChecked { get; set; }
+        public int PassedCount { get; set; }
+        public int MismatchCount { get; set; }
     }
 
     /// <summary>
@@ -132,6 +280,7 @@ namespace NPPChemDataImporter
     /// </summary>
     public class TargetImportSummary
     {
+        public int TargetKey { get; set; }
         public string TargetName { get; set; }
         public string OutputPath { get; set; }
         public int AddedCount { get; set; }
